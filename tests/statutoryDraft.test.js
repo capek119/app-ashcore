@@ -227,24 +227,24 @@ test('statutory notes reconcile category and aged schedules without printing cou
   const bm=renderStatutoryDraftHtml(buildStatutoryDraft({...opts,lang:'BM'}));
   for(const html of [en,word]){
     const n5=html.match(/<h2>\d+\. Trade and other receivables<\/h2>([\s\S]*?)<\/article>/)[1];
-    assert.match(n5, /2026 · RM.*2025 · RM/);
+    assert.match(n5, />2026<\/span><span>RM<.*>2025<\/span><span>RM</);
     for(const [label,current,prior] of [
-      ['Trade receivables','20,000.00','18,000.00'],['Prepayments','2,000.00','—'],
-      ['Deposits paid','1,500.00','—'],['Amounts due from related parties','1,500.00','—'],
-      ['Other receivables and prepayments','5,000.00','4,000.00'],
-      ['Total trade and other receivables','25,000.00','22,000.00'],
+      ['Trade receivables','20,000','18,000'],['Prepayments','2,000','—'],
+      ['Deposits paid','1,500','—'],['Amounts due from related parties','1,500','—'],
+      ['Other receivables and prepayments','5,000','4,000'],
+      ['Total trade and other receivables','25,000','22,000'],
     ]) assert.ok(n5.includes(label+'</span>') && new RegExp(label+'</span><span[^>]*>'+current+'</span><span[^>]*>'+prior+'</span>').test(n5),label);
     assert.match(n5, /<p[^>]*>.*Standard terms are 30 days\. Source reference: WP-AR-05/);
-    for(const [label,amount] of [['Accruals','2,400.00'],['Advances received','600.00'],['Term loans','20,000.00'],
-      ['Cash at bank as recorded','75,000.00'],['Cash on hand','3,000.00'],['Merchandise','20,000.00'],['Finished goods','2,000.00'],
-      ['Equipment sales','100,000.00'],['Service revenue','24,000.00']]) assert.match(html,new RegExp(label+'</span><span[^>]*>'+amount+'</span>'));
+    for(const [label,amount] of [['Accruals','2,400'],['Advances received','600'],['Term loans','20,000'],
+      ['Cash at bank as recorded','75,000'],['Cash on hand','3,000'],['Merchandise','20,000'],['Finished goods','2,000'],
+      ['Equipment sales','100,000'],['Service revenue','24,000']]) assert.match(html,new RegExp(label+'</span><span[^>]*>'+amount+'</span>'));
     const receivablesNo = m.notes.find(n=>n.title.includes('Trade and other receivables')).title.split('.')[0];
     assert.match(html,new RegExp('href="#note-'+receivablesNo+'"'));
     assert.doesNotMatch(html,/Evidence outstanding before issue|Not supplied or not supported/);
     assert.doesNotMatch(html,/Private customer id|bank_charges|Operating bank|Trade receivables ageing|Trade payables ledger movement|Capital allowance absorbed in estimator|<table(?:\s|>)/i);
   }
-  assert.match(bm,/Prabayaran<\/span><span[^>]*>2,000\.00/);
-  assert.match(bm,/Deposit dibayar<\/span><span[^>]*>1,500\.00/);
+  assert.match(bm,/Prabayaran<\/span><span[^>]*>2,000/);
+  assert.match(bm,/Deposit dibayar<\/span><span[^>]*>1,500/);
   assert.match(bm,/Terma biasa ialah 30 hari/);
   assert.deepEqual(get(m,'position','Other receivables'),[5000,4000]);
   const sheets = statutoryDraftWorkbookRows(m);

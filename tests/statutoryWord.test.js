@@ -54,8 +54,8 @@ for(const lang of ['EN','BM']) test(`native editable statutory Word package (${l
   assert.match(xml,/w:bookmarkStart[^>]*w:name="stmt_position"/);
   assert.match(xml,/w:hyperlink[^>]*w:anchor="note_\d+"/,'clickable note references');
   assert.match(xml,/Meranti &lt;Trial&gt;/);
-  assert.match(xml,/>124,000\.00<.*>26,100\.00</s);
-  assert.match(xml,/>28,000\.00<.*>\(20,000\.00\)<.*>\(10,000\.00\)</s);
+  assert.match(xml,/>124,000<.*>26,100</s);
+  assert.match(xml,/>28,000<.*>\(20,000\)<.*>\(10,000\)</s);
   assert.match(xml,lang==='EN'?/Reviewed funding memo.*WP-01/:/Memo pembiayaan disemak.*WP-01/);
   assert.doesNotMatch(xml,/UNREVIEWED_SECRET|Do not disclose|<w:drawing|<w:altChunk|<w:pBdr/);
   assert.ok(![...entries.keys()].some(path=>path.startsWith('word/media/')));

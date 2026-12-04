@@ -1,3 +1,4 @@
+import { checkPriorPeriod } from './statutoryLayout.js';
 import { analyseSchedule, otherBalance, stockBalance, tradeSchedule, loanBalance } from './statutoryBreakdowns.js';
 import { reconcilePpeClasses } from './statutoryPpeClasses.js';
 import { renderFormalStatutoryPack } from './statutoryPresentation.js';
@@ -88,7 +89,7 @@ export function statutoryDraftFramework(standard, companyType) {
 // Consumes the exact same generated financial result as the app. No calculation
 // of an unsupported prior cash flow or unsupported note from closing balances.
 export function buildStatutoryDraft({
-  result, period, priorYear, priorIncome = false, priorBalance = false, priorFields,
+  result, period, priorYear, priorPeriod, priorIncome = false, priorBalance = false, priorFields,
   priorCashVerified = false, priorCashFlow, companyName, companyRegNo,
   companyType, standard, disclosures, ppeRegister, schedules = {}, bankLabels = {}, profitRules = {}, priorRevenue = {}, lang = 'EN',
 }) {
@@ -99,6 +100,15 @@ export function buildStatutoryDraft({
   const start = formatDate(period.start, bm), end = formatDate(period.end, bm);
   const year = period.end.slice(0, 4);
   const prior = String(priorYear ?? '');
+  const confirmedPriorPeriod = checkPriorPeriod(priorPeriod, period, priorYear).dates;
+  const span = value => (Date.parse(value.end) - Date.parse(value.start)) / 86400000 + 1;
+  // A one-day difference between two full annual periods can be a leap day.
+  const differentLengths = confirmedPriorPeriod && span(period) !== span(confirmedPriorPeriod)
+    && ![span(period),span(confirmedPriorPeriod)].every(days => days === 365 || days === 366);
+  const comparisonFootnotes = differentLengths ? [tr(
+    'The current and prior periods cover different lengths and their amounts may not be directly comparable.',
+    'Tempoh semasa dan terdahulu mempunyai tempoh berbeza dan amaunnya mungkin tidak dapat dibandingkan secara langsung.',
+  )] : [];
   const who = companyName || tr('Company name not supplied', 'Nama syarikat tidak diberikan');
   const sole = companyType === 'ENTERPRISE';
   const framework = statutoryDraftFramework(standard, companyType);
@@ -478,7 +488,7 @@ export function buildStatutoryDraft({
       evidence('significantJudgements', tr('Significant judgements and estimation uncertainty', 'Pertimbangan penting dan ketidakpastian anggaran')),
       evidence('goingConcern', tr('Going concern assessment and material uncertainties', 'Penilaian usaha berterusan dan ketidakpastian material')),
     ] },
-    { title: tr('3. Revenue and material expenses', '3. Hasil dan perbelanjaan material'),
+    { title: tr('3. Revenue and material expenses', '3. Hasil dan perbelanjaan material'), periodKind:'flow',
       rows: [
         heading('Revenue by recorded stream','Hasil mengikut aliran direkodkan'),
         ...revenueCategories,
@@ -627,7 +637,7 @@ export function buildStatutoryDraft({
   const renumber = rows => rows.map(row=>row.note?{...row,note:noteNumbers.get(row.note)}:row);
   return {
     lang: bm ? 'ms' : 'en', who, companyRegNo,
-    startDate:start, endDate:end, statutoryCompany:framework.statutoryCompany,
+    startDate:start, endDate:end, reportingDates: { current:{start:period.start,end:period.end}, prior:confirmedPriorPeriod }, statutoryCompany:framework.statutoryCompany,
     title: tr('Draft financial statements', 'Draf penyata kewangan'),
     basisLabel,
     draft: tr('DRAFT — NOT APPROVED FOR ISSUE', 'DRAF — BELUM DILULUSKAN UNTUK DITERBITKAN'),
@@ -641,15 +651,15 @@ export function buildStatutoryDraft({
         sheet: tr('Balance Sheet', 'Kedudukan Kewangan'), rows: renumber(position), columns: periodCols,
         footnotes: priorBalance ? [tr('Prior-year totals use the supplied balances. An individual comparative not supplied is not shown as nil. Review the complete prior signed accounts before issue.','Jumlah tahun terdahulu menggunakan baki yang dibekalkan. Perbandingan baris yang tidak dibekalkan tidak ditunjukkan sebagai sifar. Semak akaun terdahulu yang ditandatangani sebelum terbitan.')] : [] },
       { key: 'profit', title: sole ? tr('Statement of profit or loss','Penyata untung rugi') : tr('Statement of profit or loss and other comprehensive income','Penyata untung rugi dan pendapatan komprehensif lain'),
-        sheet: tr('Income Statement', 'Penyata Pendapatan'), rows: renumber(profit), columns: periodCols },
+        sheet: tr('Income Statement', 'Penyata Pendapatan'), rows: renumber(profit), columns: periodCols, footnotes:comparisonFootnotes },
       { key: 'equity', title: tr(sole ? 'Owner equity movement' : 'Statement of changes in equity', sole ? 'Pergerakan ekuiti pemilik' : 'Penyata perubahan ekuiti'),
         sheet: tr('Changes in Equity', 'Perubahan Ekuiti'), rows: renumber(equity), columns: [capitalLabel, retainedLabel, ...(showReserves ? [tr('Other reserves','Rizab lain')] : []), tr('Total equity', 'Jumlah ekuiti')], footnotes: equityNotes },
       { key: 'cash', title: tr('Statement of cash flows (indirect)', 'Penyata aliran tunai (tidak langsung)'),
         sheet: tr('Cash Flow', 'Aliran Tunai'), rows: renumber(cash), columns: periodCols,
-        footnotes: priorCash.status === 'verified'
+        footnotes: [...comparisonFootnotes, ...(priorCash.status === 'verified'
           ? [tr('Prior cash-flow summary matched to prior balance sheet cash. Source entered by preparer: ', 'Ringkasan aliran tunai terdahulu dipadankan dengan tunai kunci kira-kira. Sumber dimasukkan oleh penyedia: ') + priorCash.sourceRef + '.',
             tr('Only opening/closing and net flow totals were supplied. Prior activity detail is not supplied; a dash is not zero.', 'Hanya baki awal/akhir dan jumlah aliran bersih diberikan. Butiran aktiviti terdahulu tidak diberikan; tanda sengkang bukan sifar.')]
-          : [tr('Prior-period cash flow activity and opening cash are not provided. The prior closing balance is shown only if supplied from prior financial position data. Dashes mean no comparative supplied, not zero.', 'Aktiviti aliran tunai dan baki awal tempoh terdahulu tidak diberikan. Baki penutup terdahulu dipaparkan hanya jika dibekalkan daripada kedudukan kewangan terdahulu. Tanda sengkang bermaksud data perbandingan tidak diberikan, bukan sifar.') ] },
+          : [tr('Prior-period cash flow activity and opening cash are not provided. The prior closing balance is shown only if supplied from prior financial position data. Dashes mean no comparative supplied, not zero.', 'Aktiviti aliran tunai dan baki awal tempoh terdahulu tidak diberikan. Baki penutup terdahulu dipaparkan hanya jika dibekalkan daripada kedudukan kewangan terdahulu. Tanda sengkang bermaksud data perbandingan tidak diberikan, bukan sifar.') ])] },
     ], notes:availableNotes, notesSheet: tr('Notes', 'Nota'), workingPapers, workingPapersSheet: tr('Working Papers','Kertas Kerja'),
   };
 }

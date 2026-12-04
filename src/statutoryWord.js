@@ -1,6 +1,7 @@
+import { amountHeadings, headingLines, statementHeadingOptions, statutoryAmount as amount, statutoryNilMessage } from './statutoryLayout.js';
 import {
   AlignmentType, Bookmark, BorderStyle, Document, HeadingLevel, InternalHyperlink,
-  Packer, Paragraph, Table, TableCell, TableLayoutType, TableRow, TextRun, WidthType,
+  Packer, Paragraph, Table, TableCell, TableLayoutType, TableRow, TextRun, VerticalAlign, WidthType,
 } from 'docx';
 
 const font = 'Times New Roman';
@@ -8,9 +9,6 @@ const sheetWidth = 9410;
 const noBorder = { style: BorderStyle.NONE };
 const rule = { style: BorderStyle.SINGLE, color: 'B7B7B7', size: 4 };
 const noBorders = { top:noBorder, bottom:noBorder, left:noBorder, right:noBorder, insideHorizontal:noBorder, insideVertical:noBorder };
-const numberFormat = new Intl.NumberFormat('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const amount = value => typeof value !== 'number' || !Number.isFinite(value) ? '—' :
-  value < 0 ? '(' + numberFormat.format(-value) + ')' : numberFormat.format(value);
 const wordText = value => String(value ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
 const noteNum = title => Number(/^([0-9]+)\.\s/.exec(title)?.[1] || 0);
 const available = row => row.kind || row.values.some(value => value != null);
@@ -36,10 +34,11 @@ function heading(content, level, options = {}) {
     spacing:{ before:180, after:130 }, keepNext:true, ...options });
 }
 
-function cell(value, width, { align = AlignmentType.LEFT, header = false, kind = '', numeric = false, ref } = {}) {
+function cell(value, width, { align = AlignmentType.LEFT, header = false, kind = '', numeric = false, ref, fontSize = 20 } = {}) {
   const isSum = numeric && (kind==='subtotal' || kind==='total');
   return new TableCell({
     width:{ size:width, type:WidthType.DXA },
+    verticalAlign:header ? VerticalAlign.BOTTOM : VerticalAlign.TOP,
     margins:{ top:38, bottom:38, left:78, right:78 },
     borders:{
       top:isSum ? rule : noBorder, bottom:numeric && kind==='total' ? { style:BorderStyle.DOUBLE,size:5,color:'444444' } : numeric && header ? rule : noBorder,
@@ -47,17 +46,17 @@ function cell(value, width, { align = AlignmentType.LEFT, header = false, kind =
     },
     children:[paragraph(ref ? [link(value, ref)] : value, {
       alignment:align, bold:header || ['heading','subtotal','total'].includes(kind),
-      size:20, spacing:{ after:0, line:246 }, ...(kind==='indent' ? { indent:{ left:220 } } : {}),
+      size:fontSize, spacing:{ after:0, line:header ? 220 : 246 }, ...(kind==='indent' ? { indent:{ left:220 } } : {}),
     })],
   });
 }
 
-function schedule(rows, labels, noteLabel, knownNotes) {
+function schedule(rows, labels, noteLabel, knownNotes, lang, desc) {
   const display = rows.filter(available);
   if (!display.some(r => r.kind!=='heading')) return null;
   const hasRefs = noteLabel != null;
-  const referenceWidth = hasRefs ? 700 : 0;
-  const numericWidth = labels.length > 3 ? 1420 : labels.length===3 ? 1580 : 1800;
+  const referenceWidth = hasRefs ? 570 : 0;
+  const numericWidth = labels.length > 3 ? 1580 : labels.length===3 ? 1710 : 2010;
   const numericWidths = labels.map(()=>numericWidth);
   const labelWidth = sheetWidth - referenceWidth - numericWidths.reduce((sum,w)=>sum+w,0);
   const widths = [labelWidth, ...(hasRefs?[referenceWidth]:[]), ...numericWidths];
@@ -68,9 +67,9 @@ function schedule(rows, labels, noteLabel, knownNotes) {
       new TableRow({
         tableHeader:true, cantSplit:true,
         children:[
-          cell(hasRefs ? '' : labels.description, labelWidth, {header:true}),
+          cell(hasRefs ? '' : desc, labelWidth, {header:true}),
           ...(hasRefs ? [cell(noteLabel,referenceWidth,{align:AlignmentType.CENTER,header:true})] : []),
-          ...labels.map((label,i)=>cell(label,numericWidths[i],{align:AlignmentType.RIGHT,numeric:true,header:true})),
+          ...labels.map((label,i)=>cell(headingLines(label,lang).join('\n'),numericWidths[i],{align:AlignmentType.CENTER,numeric:true,header:true,fontSize:label.range?18:20})),
         ],
       }),
       ...display.map(row=>new TableRow({
@@ -98,11 +97,12 @@ export async function buildStatutoryWordBlob(model) {
   const notesTitle = tr('Notes to the financial statements','Nota kepada penyata kewangan');
   const assuranceTitle = tr('Company reporting and authorisation','Pelaporan dan kelulusan syarikat');
   const noteLabel = tr('Note','Nota');
-  const nil = tr('A dash indicates information not supplied; nil amounts are shown as 0.00.','Tanda sengkang bermaksud maklumat tidak dibekalkan; jumlah sifar dipaparkan sebagai 0.00.');
+  const nil = statutoryNilMessage(model.lang);
   const relation = tr('The accompanying notes form part of these draft financial statements.','Nota yang disertakan merupakan sebahagian daripada penyata kewangan draf ini.');
   const knownNotes = new Set(model.notes.map(n=>noteNum(n.title)).filter(Boolean));
-  const yearLabels = [model.years.current+' · RM', model.years.prior ? model.years.prior+' · RM' : tr('Prior period · RM','Tempoh terdahulu · RM')];
-  const figures = values => Object.assign([...values],{description:model.labelCol || tr('Description','Keterangan')});
+  const description = model.labelCol || tr('Description','Keterangan');
+  const writeSchedule = (rows, headings, refs = null) =>
+    schedule(rows,headings,refs,knownNotes,model.lang,description);
   const human = values => (values ?? []).filter(value=>typeof value === 'string' && value.trim()).map(value=>paragraph(value,{size:20}));
   const toc = [
     ...(model.statutoryCompany ? [['approval_status',assuranceTitle]] : []),
@@ -138,8 +138,7 @@ export async function buildStatutoryWordBlob(model) {
   );
   for (const s of model.sections) {
     content.push(...pageHead(s.title,target(s.key),s.key==='position'?tr('As at ','Pada ')+end:period));
-    const cols=s.key==='equity'?s.columns.map(c=>c+' (RM)'):yearLabels;
-    const table=schedule(s.rows,figures(cols),noteLabel,knownNotes);
+    const table=writeSchedule(s.rows,amountHeadings(model,statementHeadingOptions(s)),noteLabel);
     if (table) content.push(table);
     content.push(...human([relation,...(s.footnotes || []),nil]));
   }
@@ -147,10 +146,10 @@ export async function buildStatutoryWordBlob(model) {
   for (const note of model.notes) {
     const number=noteNum(note.title);
     content.push(heading(note.title,HeadingLevel.HEADING_2,number ? {bookmark:noteTarget(number)}:{}));
-    const base = schedule(note.rows ?? [],figures(note.columns ?? yearLabels),null,knownNotes);
+    const base = writeSchedule(note.rows ?? [],amountHeadings(model,{columns:note.columns,flow:note.periodKind==='flow'}));
     if (base) content.push(base);
     for (const sub of note.schedules ?? []) {
-      const table=schedule(sub.rows ?? [],figures(sub.columns ?? yearLabels),null,knownNotes);
+      const table=writeSchedule(sub.rows ?? [],amountHeadings(model,{columns:sub.columns,flow:(sub.periodKind??note.periodKind)==='flow'}));
       if (table) content.push(heading(sub.title,HeadingLevel.HEADING_3),table);
     }
     content.push(...human(note.paragraphs));

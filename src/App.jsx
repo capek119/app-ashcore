@@ -1,3 +1,4 @@
+import { blankPriorPeriod, checkPriorPeriod, priorPeriodScope } from './statutoryLayout.js';
 import React, { useState, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { buildTaxWorkingPaper, renderTaxWorkingPaperHtml, taxWorkingPaperWorkbookRows } from './taxWorkingPaper.js';
@@ -1490,6 +1491,7 @@ export default function App() {
   const bankImportLock = useRef(false);
   const priorFSYearRef = useRef(null); // For priorFSYear
   const [priorFSYear, setPriorFSYear] = useState(new Date().getFullYear() - 1);
+  const [savedPriorPeriod, setSavedPriorPeriod] = useState(blankPriorPeriod);
   const [priorCashFlow, setPriorCashFlow] = useState(newPriorCashDraft);
   const [priorFSApplied, setPriorFSApplied] = useState(false); // Track if prior FS applied
   const [currentYear, setCurrentYear] = useState(new Date().getFullYear());
@@ -1896,6 +1898,13 @@ export default function App() {
   const bankReportingPeriod = getReportingPeriod({
     currentYear, financialYearEnd, isNewCompany, reportingPeriodStart, reportingPeriodEnd,
   });
+  const comparativeScope = priorPeriodScope(workspaceId, companyName, companyRegNo, bankReportingPeriod, priorFSYear);
+  const priorStatutoryPeriod = comparativeScope && savedPriorPeriod.scope === comparativeScope ? savedPriorPeriod : blankPriorPeriod();
+  const priorPeriodCheck = checkPriorPeriod(priorStatutoryPeriod, bankReportingPeriod, priorFSYear);
+  const updatePriorPeriod = (key, value) => setSavedPriorPeriod(prev => ({
+    ...(prev.scope === comparativeScope ? prev : blankPriorPeriod()),
+    scope:comparativeScope, [key]:value,
+  }));
   const selectedDisclosureFramework = statutoryDraftFramework(accountingStandard, companyType);
   const noteScope = selectedDisclosureFramework.statutoryCompany && ['MFRS','MPERS'].includes(selectedDisclosureFramework.key)
     ? disclosureScope(companyRegNo, companyName, bankReportingPeriod, selectedDisclosureFramework.key) : '';
@@ -4077,7 +4086,7 @@ export default function App() {
       return null;
     }
     return buildStatutoryDraft({
-      result: res, period: bankReportingPeriod, priorYear: priorFSYear,
+      result: res, period: bankReportingPeriod, priorYear: priorFSYear, priorPeriod:priorPeriodCheck.dates,
       priorIncome: priorFinancialEvidence(priorISItems),
       priorBalance: priorFinancialEvidence(priorBSItems),
       priorFields: priorBSItems.filter(item => priorFinancialEvidence([item])).map(item => item.id),
@@ -5505,6 +5514,7 @@ export default function App() {
       financialYearEnd,
       currentYear,
       priorFSYear,
+      priorStatutoryPeriod,
       priorCashFlow,
       statutoryDisclosures,
       // V10: New company workflow
@@ -5587,6 +5597,7 @@ export default function App() {
     setCurrentYear(data.currentYear);
     setPriorFSYear(data.priorFSYear);
     setPriorCashFlow(data.priorCashFlow);
+    setSavedPriorPeriod(data.priorStatutoryPeriod);
     setStatutoryDisclosures(data.statutoryDisclosures);
     setIsNewCompany(data.isNewCompany);
     setIncorporationDate(data.incorporationDate);
@@ -6509,6 +6520,17 @@ export default function App() {
               </div>
             </div>
             
+            <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
+              <legend>Optional dates from the prior financial statements</legend>
+              <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Copy the actual prior period start and end from the prior accounts. Leave both blank if unknown. The export then uses the prior year only.</p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
+                {['start','end'].map(key => <label key={key} style={{ fontSize: 12 }}>
+                  {key === 'start' ? 'Prior period start' : 'Prior period end'}
+                  <input type="date" disabled={!comparativeScope} value={priorStatutoryPeriod[key]} onChange={e=>updatePriorPeriod(key,e.target.value)} style={{display:'block', width:'100%'}} />
+                </label>)}
+              </div>
+              {!priorPeriodCheck.valid && <p role="status" style={{ fontSize: 12, color:'var(--prior-fg)' }}>Dates are not used until both are valid, the prior period ends in the selected prior year, and it ends before the current period starts.</p>}
+            </fieldset>
             <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
               <legend>Optional prior cash-flow comparative</legend>
               <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Use the totals in the sourced prior cash-flow statement. Enter outflows as negative amounts. An unconfirmed comparative is not exported.</p>

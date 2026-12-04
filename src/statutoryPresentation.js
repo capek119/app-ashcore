@@ -1,5 +1,5 @@
+import { amountHeadings, headingLines, statementHeadingOptions, statutoryAmount as money, statutoryNilMessage } from './statutoryLayout.js';
 const esc = value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = value => value == null ? '—' : (value<0?'(':'')+Math.abs(value).toLocaleString('en-MY',{minimumFractionDigits:2,maximumFractionDigits:2})+(value<0?')':'');
 const rg = /^([0-9]+)\.\s+(.+)$/;
 const noteNum = title => Number(title.match(rg)?.[1] || 0);
 const officialStyle = `
@@ -32,11 +32,14 @@ a{color:inherit}
 .line{display:flex;align-items:flex-start;gap:0;margin:0;padding:2.05pt 0;break-inside:avoid}
 .label{flex:1;min-width:0;padding-right:7pt;overflow-wrap:anywhere}
 .ref{width:26pt;flex:0 0 26pt;text-align:center;font-size:9pt;color:#292929}
-.fig{flex:0 0 76pt;width:76pt;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;margin-left:4pt}
+.fig{flex:0 0 76pt;width:76pt;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;letter-spacing:-.08pt;margin-left:4pt}
 .statement.has-4 .fig{flex-basis:64pt;width:64pt}
 .statement.has-3 .fig{flex-basis:70pt;width:70pt}
-.column-headers{font-weight:bold;padding-bottom:4pt;border-bottom:.55pt solid #535353;margin-bottom:3pt;break-after:avoid}
-.column-headers .fig{white-space:normal}
+.column-headers{align-items:flex-end;font-weight:bold;margin-bottom:3pt;break-after:avoid}
+.column-headers .fig{white-space:normal;overflow-wrap:anywhere;text-align:center;border-bottom:.5pt solid #949494;padding-bottom:2pt}
+.column-headers .fig span{display:block}
+.column-headers .fig span:last-child{font-size:9pt}
+.column-headers .date-range{font-size:9pt;line-height:1.1}
 .fin-heading .label{font-weight:bold;text-transform:uppercase}
 .fin-heading{margin-top:7pt;break-after:avoid}
 .fin-subtotal,.fin-total{font-weight:bold}
@@ -44,7 +47,7 @@ a{color:inherit}
 .fin-total .fig{border-bottom:2px double #292929;padding-bottom:3pt}
 .fin-total{margin-bottom:4pt}
 .formal-small{font-size:9.5pt;line-height:1.42;white-space:pre-line;overflow-wrap:anywhere;margin:6pt 0}
-.statement-foot{margin-top:13pt;padding-top:4pt;border-top:.5pt solid #9d9d9d}
+.statement-foot{margin-top:13pt;padding-top:4pt}
 .statement-foot p{margin:3pt 0}
 .notes h2{font-size:11.5pt;line-height:1.25;margin:12pt 0 5pt;break-after:avoid;page-break-after:avoid}
 .notes h3{font-size:10.5pt;margin:8pt 0 3pt;break-after:avoid}
@@ -88,7 +91,7 @@ export function renderFormalStatutoryPack(model, kind='html') {
   const reg=model.companyRegNo ? tr('Registration No. ', 'No. Pendaftaran ') + model.companyRegNo : tr('Registration number not supplied','Nombor pendaftaran tidak dibekalkan');
   const notes=new Map(model.notes.map(n=>[noteNum(n.title),n]).filter(([n])=>n));
   const noteColumn=tr('Note','Nota');
-  const msgNil=tr('A dash indicates information not supplied; nil amounts are shown as 0.00.','Tanda sengkang bermaksud maklumat tidak dibekalkan; jumlah sifar dipaparkan sebagai 0.00.');
+  const msgNil=statutoryNilMessage(model.lang);
   const relation=tr('The accompanying notes form part of these draft financial statements.','Nota yang disertakan merupakan sebahagian daripada penyata kewangan draf ini.');
   const pageHeading = (title,dateText='')=>`<header class="doc-head"><strong>${esc(model.who)}</strong><p>${esc(reg)}</p><h1>${esc(title)}</h1>${dateText?`<p>${esc(dateText)}</p>`:''}<p class="draft">${esc(model.draft)}</p></header>`;
   const paragraph=(text,cl='formal-small')=>`<p class="${cl}">${esc(text)}</p>`;
@@ -100,26 +103,27 @@ export function renderFormalStatutoryPack(model, kind='html') {
     if (!links.length) return '';
     return `<p class="formal-small">${tr('Related statement:','Penyata berkaitan:')} ${links.map(section=>`<a href="#statement-${section.key}">${esc(section.title)}</a>`).join('; ')}.</p>`;
   };
+  const amountHead = c => `<span class="fig${c.range?' date-range':''}"${wordCss.figure}>${headingLines(c,model.lang).map(part=>`<span>${esc(part)}</span>`).join('')}</span>`;
   const primaryRow=r=>`<p class="line fin-${r.kind||'detail'}"${wordCss.row}><span class="label"${wordCss.label}>${esc(r.label)}</span><span class="ref"${wordCss.ref}>${noteRef(r.note)}</span>${r.values.map(v=>`<span class="fig"${wordCss.figure}>${r.kind==='heading'?'':esc(money(v))}</span>`).join('')}</p>`;
   const statementSections=model.sections.map(s=>{
     const dateText=s.key==='position' ? tr('As at ', 'Pada ') + (model.endDate||model.years.current)
       : tr('For the financial period ended ', 'Bagi tempoh kewangan berakhir ') + (model.endDate||model.years.current);
-    const labels=s.key==='equity'?s.columns.map(c=>c+' (RM)'):[model.years.current+' · RM',model.years.prior?model.years.prior+' · RM':tr('Prior period · RM','Tempoh terdahulu · RM')];
-    const columns=`<p class="line column-headers"${wordCss.row}><span class="label"${wordCss.label}></span><span class="ref"${wordCss.ref}>${noteColumn}</span>${labels.map(c=>`<span class="fig"${wordCss.figure}>${esc(c)}</span>`).join('')}</p>`;
+    const labels=amountHeadings(model,statementHeadingOptions(s));
+    const columns=`<p class="line column-headers"${wordCss.row}><span class="label"${wordCss.label}></span><span class="ref"${wordCss.ref}>${noteColumn}</span>${labels.map(amountHead).join('')}</p>`;
     return `<section id="statement-${s.key}" class="page">${pageHeading(s.title,dateText)}<div class="statement has-${labels.length}" aria-label="${esc(s.title)}">${columns}${s.rows.filter(visibleRow).map(primaryRow).join('')}</div><div class="statement-foot">${[relation,...(s.footnotes||[]),msgNil].map(x=>paragraph(x)).join('')}</div></section>`;
   }).join('');
   const tocRows=[...(model.statutoryCompany?[['approval-status',tr('Company reporting and authorisation','Pelaporan dan kelulusan syarikat')]]:[]),...model.sections.map(s=>['statement-'+s.key,s.title]),['financial-notes',tr('Notes to the financial statements','Nota kepada penyata kewangan')]];
-  const yearLabels = [model.years.current+' · RM',model.years.prior ? model.years.prior+' · RM' : tr('Prior period · RM','Tempoh terdahulu · RM')];
-  const schedule = (rows=[], labels=yearLabels, label=tr('Financial disclosure schedule','Jadual pendedahan kewangan')) => {
+  const schedule = (rows=[], headingColumns, label=tr('Financial disclosure schedule','Jadual pendedahan kewangan'), periodKind) => {
+    const labels = amountHeadings(model,{columns:headingColumns,flow:periodKind==='flow'});
     const usable = rows.filter(row=>row.kind==='heading'||row.values.some(v=>v!=null));
     if (!usable.some(row=>row.kind!=='heading')) return '';
-    const columns = `<div class="line column-headers"${wordCss.row}><span class="label"${wordCss.label}>${esc(tr('Description','Keterangan'))}</span>${labels.map(c=>`<span class="fig"${wordCss.figure}>${esc(c)}</span>`).join('')}</div>`;
+    const columns = `<div class="line column-headers"${wordCss.row}><span class="label"${wordCss.label}>${esc(tr('Description','Keterangan'))}</span>${labels.map(amountHead).join('')}</div>`;
     return `<div class="statement note-schedule has-${labels.length}" aria-label="${esc(label)}">${columns}${usable.map(r=>`<div class="line fin-${r.kind||'detail'}"${wordCss.row}><span class="label"${wordCss.label}>${esc(r.label)}</span>${r.values.map(v=>`<span class="fig"${wordCss.figure}>${r.kind==='heading'?'':esc(money(v))}</span>`).join('')}</div>`).join('')}</div>`;
   };
   const notesPage=`<section id="financial-notes" class="page notes">${pageHeading(tr('Notes to the financial statements','Nota kepada penyata kewangan'),tr('For the financial period ended ','Bagi tempoh kewangan berakhir ')+(model.endDate||model.years.current))}
     ${paragraph(msgNil)}${model.notes.map(n=>{
       const number=noteNum(n.title);
-      return `<article class="note-cluster"${number?` id="note-${number}"`:''}><h2>${esc(n.title)}</h2>${schedule(n.rows,n.columns,n.title)}${(n.schedules||[]).map(b=>`<h3>${esc(b.title)}</h3>${schedule(b.rows,b.columns,b.title)}`).join('')}${n.paragraphs.map(x=>paragraph(x)).join('')}${relatedStatements(number)}</article>`;
+      return `<article class="note-cluster"${number?` id="note-${number}"`:''}><h2>${esc(n.title)}</h2>${schedule(n.rows,n.columns,n.title,n.periodKind)}${(n.schedules||[]).map(b=>`<h3>${esc(b.title)}</h3>${schedule(b.rows,b.columns,b.title,b.periodKind??n.periodKind)}`).join('')}${n.paragraphs.map(x=>paragraph(x)).join('')}${relatedStatements(number)}</article>`;
     }).join('')}</section>`;
   return `<!doctype html><html lang="${esc(model.lang)}"${word?' xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"':''}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(model.who+' · '+model.title)}</title><style>${officialStyle}${word?msStyle:''}</style></head><body>
   <section class="cover"><p class="cover-name">${esc(model.who)}</p><p class="cover-reg">${esc(reg)}</p><h1>${esc(model.title)}</h1><p>${esc(tr('For the financial period ended ','Bagi tempoh kewangan berakhir ')+(model.endDate||model.years.current))}</p><p class="cover-basis">${esc(model.basisLabel)}</p><p class="cover-draft">${esc(model.draft)}</p><p class="cover-limit">${esc(tr('Prepared for review from the accounting records and supporting information supplied.','Disediakan untuk semakan daripada rekod perakaunan dan maklumat sokongan yang dibekalkan.'))}</p></section>

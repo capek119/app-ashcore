@@ -1,3 +1,4 @@
+import { normalizePriorPeriod } from './statutoryLayout.js';
 import { normalizeDisclosureWorkspace } from './disclosureNotes.js';
 import { normalizePriorCashDraft } from './statutoryDraft.js';
 import { validateSessionCollections } from './reportControls.js';
@@ -81,6 +82,7 @@ export function normalizeWorkspace(data, {
   };
   out.currentYear = fiscalYear('currentYear', year);
   out.priorFSYear = fiscalYear('priorFSYear', out.currentYear - 1);
+  out.priorStatutoryPeriod = normalizePriorPeriod(data.priorStatutoryPeriod);
   out.priorCashFlow = normalizePriorCashDraft(data.priorCashFlow);
   out.statutoryDisclosures = normalizeDisclosureWorkspace(data.statutoryDisclosures);
   const fiscalMonth = data.financialYearEnd == null || data.financialYearEnd === '' ? 12 : Number(data.financialYearEnd);
