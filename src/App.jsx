@@ -4079,9 +4079,16 @@ export default function App() {
       result: res, period: bankReportingPeriod, priorYear: priorFSYear,
       priorIncome: priorFinancialEvidence(priorISItems),
       priorBalance: priorFinancialEvidence(priorBSItems),
+      priorFields: priorBSItems.filter(item => priorFinancialEvidence([item])).map(item => item.id),
       priorCashVerified, priorCashFlow,
       companyName, companyRegNo, companyType, standard: accountingStandard, lang,
       disclosures: currentStatutoryDisclosures,
+      ppeRegister: ppeRegister.map(asset => {
+        const depreciation = calculatePPEDepreciation(asset);
+        return {category:asset.category,label:PPE_CATEGORIES[asset.category]?.label,acquisitionDate:asset.acquisitionDate,
+          disposed:asset.disposed,cost:Number(asset.cost),openDep:Number(asset.accDepBF||0),
+          currentDep:depreciation.currentDep,closeDep:depreciation.accDepCF};
+      }),
     });
   };
   const generateFullFS = (lang = 'EN') => {

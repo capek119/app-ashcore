@@ -3,6 +3,8 @@ export const disclosureTopics = [
   ['basisOfMeasurement','Basis of measurement','State the measurement basis, presentation currency and units used. Identify any exceptions.','General'],
   ['accountingPolicies','Other material accounting policies','Include only policies material to understanding this entity’s accounts. Distinguish policies applied from standards not yet applied.','General'],
   ['significantJudgements','Significant judgements and estimation uncertainty','Describe material judgements and the nature and carrying amount of items at risk of significant adjustment.','General'],
+  ['otherComprehensiveIncome','Current-period other comprehensive income','Confirm an absence only after reviewing relevant account movements and transactions. If OCI exists, enter review wording and complete the OCI statement externally.','General',true],
+  ['priorOtherComprehensiveIncome','Prior-period other comprehensive income','Check the prior signed statement. Only confirm none when the prior evidence supports it.','General',true],
   ['goingConcern','Going concern and material uncertainties','Record the assessment period, funding evidence and any material uncertainty or alternative basis.','General'],
   ['revenuePolicy','Revenue recognition policy','Describe material performance obligations, timing of recognition and relevant contract terms.','Balances'],
   ['revenueBreakdown','Revenue disaggregation and contract balances','Add material revenue categories, receivable/contract balances and other relevant detail.','Balances'],

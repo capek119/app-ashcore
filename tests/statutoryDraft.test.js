@@ -39,7 +39,13 @@ test('formal draft shares the ledger cash, canonical period, honest prior cash a
   assert.deepEqual(get(model,'profit','Revenue'),[124000,100000]);
   assert.deepEqual(get(model,'profit','Administrative expenses'),[-22000,-18000]);
   const html = renderStatutoryDraftHtml(model), word = renderStatutoryDraftHtml(model, 'word');
-  assert.equal(html, word.replace(' xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"',''));
+  for (const sample of [html,word]) {
+    assert.match(sample, /href="#statement-position"/);
+    assert.match(sample, /href="#note-4"/);
+    assert.doesNotMatch(sample,/<table(?:\s|>)/i);
+    assert.match(sample, /Property, plant and equipment/);
+    assert.match(sample, /Net cash from investing activities/);
+  }
   assert.match(html,/Meranti &lt;&amp; Sdn Bhd&gt;/);
   assert.match(html, /Prior-period cash flow activity and opening cash are not provided/);
   assert.doesNotMatch(html,/were secured|no material reconciling items|authorised for issue by/i);
@@ -156,4 +162,35 @@ test('MFRS statutory notes extract posted PPE and tax balances and attribute che
   const future = renderStatutoryDraftHtml(buildStatutoryDraft({...base,standard:'MFRS',period:{start:'2027-01-01',end:'2027-12-31'}}));
   assert.match(future,/MFRS 18 \/ IFRS 18 applies for annual periods/);
   assert.match(future,/has not implemented or validated/);
+});
+
+test('numbered notes and draft presentation contain no HTML table and keep missing OCI separate from reviewed nil',()=>{
+ const m=buildStatutoryDraft({...base,standard:'MFRS'});
+ const html=renderStatutoryDraftHtml(m);
+ assert.doesNotMatch(html,/<table(?:\s|>)/i);
+ assert.match(html,/id="contents"/);
+ assert.match(html,/id="note-4"/);assert.match(html,/id="note-11"/);
+ assert.deepEqual(get(m,'profit','Other comprehensive income'),[null,null]);
+ const n=buildStatutoryDraft({...base,standard:'MFRS',disclosures:{otherComprehensiveIncome:{status:'none',reference:'Signed OCI checklist'}}});
+ assert.deepEqual(get(n,'profit','Other comprehensive income'),[0,null]);
+ assert.deepEqual(get(n,'profit','Total comprehensive income'),[26100,null]);
+ assert.match(renderStatutoryDraftHtml(n),/Signed OCI checklist/);
+});
+test('an omitted individual prior SOFP line is not represented as nil',()=>{
+ const m=buildStatutoryDraft({...base,priorFields:['CASH_BANK'],result:{...result,bs:{...result.bs,tr:1000,py_tr:0}}});
+ assert.deepEqual(get(m,'position','Trade receivables'),[1000,null]);
+ assert.deepEqual(get(m,'position','Cash and bank balances'),[78000,80000]);
+});
+
+test('PPE class narrative appears only when the supported register ties to postings',()=>{
+ const given={...result,bs:{...result.bs,ppe_cost:80000,ppe_accDep:26000},
+   is:{...result.is,dep:8000},tb:[...result.tb,
+   {acc:'fixed_asset',op:60000,dr:20000,cr:0,cl:80000},{acc:'accumulated_depreciation',op:-18000,dr:0,cr:8000,cl:-26000}]};
+ const ppeRegister=[
+  {category:'OFFICE',label:'Office equipment',acquisitionDate:'2023-01-01',cost:60000,openDep:18000,currentDep:6000,closeDep:24000},
+  {category:'OFFICE',label:'Office equipment',acquisitionDate:'2025-07-10',cost:20000,openDep:0,currentDep:2000,closeDep:2000}
+ ];
+ assert.match(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister})),/Office equipment: Opening cost RM 60,000.00; additions RM 20,000.00; closing cost RM 80,000.00/);
+ const bad=[{...ppeRegister[0],disposed:true},ppeRegister[1]];
+ assert.match(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister:bad})),/A class-level register reconciliation was not available/);
 });
