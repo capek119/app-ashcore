@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import './ExportCentre.css';
 
-export default function ExportCentre({ framework, onClose, onManage, onStatutory, onKpi, onTax, onDisclosures }) {
+export default function ExportCentre({ framework, onClose, onManage, onStatutory, onKpi, onTax, onDisclosures, onDashboardPdf }) {
   const [lang,setLang]=useState('EN');
   const ref=useRef(null);
   useEffect(()=>{
@@ -13,6 +13,7 @@ export default function ExportCentre({ framework, onClose, onManage, onStatutory
     {key:'management',title:'Management accounts',description:'Internal financial statements, ageing and management commentary.',formats:[['print','Print / PDF'],['pptx','PowerPoint']],send:onManage},
     {key:'statutory',title:framework.statutoryCompany?'Statutory accounts':'Business accounts',description:framework.key==='MFRS'?'MFRS (IFRS-equivalent basis selected). Draft for review; compliance not verified.':framework.key==='MPERS'?'MPERS draft. This is the Malaysian private-entity framework, not full IFRS.':'Framework not confirmed or statutory company reporting does not apply. Working draft only.',formats:[['print','Print / PDF'],['xlsx','Excel'],['word','Word (.doc)'],['html','HTML']],send:onStatutory},
     {key:'kpi',title:'KPI',description:'Dashboard metrics, profit comparisons and cash-flow charts.',formats:[['print','Print / PDF'],['xlsx','Excel']],send:onKpi},
+    ...(onDashboardPdf ? [{key:'dashboard',title:'Dashboard',description:'A printable snapshot of the financial dashboard, with charts and key ratios.',formats:[['print','Print / PDF']],send:(_,language)=>onDashboardPdf(language)}] : []),
     {key:'tax',title:'Tax computation',description:'Malaysian tax working paper and capital allowances. Review before using it to support filing; the app does not submit e-C or MITRS.',formats:[['print','Print / PDF'],['xlsx','Excel']],send:onTax},
   ];
   const keys=(e)=>{

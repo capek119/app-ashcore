@@ -1,22 +1,12 @@
 import React from 'react';
-import { cashBridge, chartScale, displayDelta, finite, operatingComparison, positiveBaseRatio } from './dashboardMetrics.js';
+import { cashBridge, chartScale, finite, operatingComparison } from './dashboardMetrics.js';
+import { dashboardOverviewData } from './dashboardExport.js';
 import './FinancialDashboard.css';
 
 const amountFormat = new Intl.NumberFormat('en-MY', { maximumFractionDigits: 2 });
 const compactFormat = new Intl.NumberFormat('en-MY', { notation: 'compact', maximumFractionDigits: 2 });
 const money = value => finite(value) === null ? 'Not available' : `${value < 0 ? '−' : ''}RM ${amountFormat.format(Math.abs(value))}`;
 const compact = value => finite(value) === null ? '—' : `${value < 0 ? '−' : ''}${compactFormat.format(Math.abs(value))}`;
-const percent = x => finite(x) === null ? '—' : `${(x * 100).toFixed(1)}%`;
-const ratio = x => finite(x) === null ? '—' : `${x.toFixed(2)}×`;
-const change = value => value === 0 ? 'No change' : `${value > 0 ? '+' : '−'}RM ${amountFormat.format(Math.abs(value))}`;
-const trend = (current, prior, comparable, year) => {
-  const delta = displayDelta(current, prior, comparable);
-  if (!delta) return null;
-  const label = delta.percent === null ? change(delta.amount)
-    : `${delta.percent > 0 ? '+' : ''}${percent(delta.percent)}`;
-  return { label: `${label} vs FY${year}`, tone: delta.amount > 0 ? 'positive' : delta.amount < 0 ? 'negative' : 'neutral' };
-};
-
 function Glyph({ name }) {
   const paths = {
     revenue: <><path d="M4 19V5m0 14h16m-13-4 4-4 3 2 5-6"/><path d="M15 7h4v4"/></>,
@@ -81,31 +71,17 @@ function CashFlow({ cf, navigate }) {
   </section>;
 }
 
-export default function FinancialDashboard({ result, company, period, year, priorYear, priorIncome, priorBalance, comparable, reportsCurrent, navigate, children }) {
-  if (!result?.is || !result?.bs) return null;
-  const { is, bs, cf } = result;
-  const gm = positiveBaseRatio(is.gp, is.rev);
-  const priorGm = priorIncome ? positiveBaseRatio(is.py_gp, is.py_rev) : null;
-  const pp = priorGm != null && gm != null && comparable ? (gm - priorGm) * 100 : null;
+export default function FinancialDashboard({ result, company, period, year, priorYear, priorIncome, priorBalance, comparable, reportsCurrent, navigate, onDashboardPdf, children }) {
+  const overview = dashboardOverviewData({ result, priorIncome, priorBalance, comparable, priorYear });
+  if (!overview) return null;
+  const { is, cf, cards, position, review } = overview;
   const y = year ?? '';
-  const cards = [
-    { name: 'Revenue', value: money(is.rev), type: 'revenue', info: trend(is.rev, priorIncome ? is.py_rev : null, comparable, priorYear), note: 'Income statement' },
-    { name: 'Profit after tax', value: money(is.np), type: 'profit', info: trend(is.np, priorIncome ? is.py_np : null, comparable, priorYear), note: 'Income statement' },
-    { name: 'Gross margin', value: percent(gm), type: 'margin', info: pp === null ? null : {label: `${pp > 0 ? '+' : ''}${pp.toFixed(1)} percentage points vs FY${priorYear}`, tone: pp > 0 ? 'positive' : pp < 0 ? 'negative' : 'neutral'}, note: 'Gross profit ÷ revenue' },
-    { name: 'Closing cash', value: money(bs.cash), type: 'cash', info: finite(cf?.netChangeInCash) == null ? null : {label: `${change(cf.netChangeInCash)} this period`, tone: cf.netChangeInCash > 0 ? 'positive' : cf.netChangeInCash < 0 ? 'negative' : 'neutral'}, note: priorBalance ? `Prior closing: ${money(bs.py_cash)}` : 'Balance sheet' },
-  ];
-  const position = [
-    ['Net margin', percent(positiveBaseRatio(is.np, is.rev)), 'Profit after tax ÷ revenue'],
-    ['Current ratio', ratio(positiveBaseRatio(bs.totCA, bs.totCL)), 'Current assets ÷ current liabilities'],
-    ['Working capital', finite(bs.totCA) != null && finite(bs.totCL) != null ? money(bs.totCA - bs.totCL) : '—', 'Current assets less current liabilities'],
-    ['Liabilities to equity', ratio(positiveBaseRatio(bs.totL, bs.totE)), 'Total liabilities ÷ closing equity'],
-  ];
-  const review = Boolean(result.postingIssues?.length || result.controlIssues?.length || result.susp?.length
-    || (finite(cf?.difference) != null && Math.abs(cf.difference) >= 0.01));
   return <div className="fd-root">
     <header className="fd-masthead">
       <div><span className="fd-overline"><i /> Ashcore / Financial overview</span><h2>Financial Dashboard</h2><p>{company || 'Current workspace'}</p></div>
-      <div className="fd-period"><strong>{period || `FY${y}`}</strong><span>MYR · Unaudited</span></div>
+      <div className="fd-period"><strong>{period || `FY${y}`}</strong><span>MYR · Unaudited</span>
+        {onDashboardPdf && <button type="button" className="fd-link" disabled={!reportsCurrent} onClick={() => onDashboardPdf('EN')}>Print dashboard / PDF</button>}
+      </div>
     </header>
     {!reportsCurrent ? <div className="fd-alert" role="status"><span>Inputs have changed. These figures are from the last generated statements.</span><button type="button" className="fd-link" onClick={() => navigate('balances')}>Open balances to regenerate</button></div>
       : review && <div className="fd-alert" role="status"><span>Review outstanding posting or reconciliation items before relying on these figures.</span><button type="button" className="fd-link" onClick={() => navigate('journal')}>Review journal</button></div>}

@@ -194,3 +194,58 @@ test('PPE class narrative appears only when the supported register ties to posti
  const bad=[{...ppeRegister[0],disposed:true},ppeRegister[1]];
  assert.match(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister:bad})),/A class-level register reconciliation was not available/);
 });
+
+test('statutory notes reconcile category and aged schedules without printing counterparty identifiers', () => {
+  const fixture = {
+    ...result, bs:{...result.bs,tr:20000,or:5000,py_tr:18000,py_or:4000,tp:8000,op:3000,inv:22000,ltBorr:20000},
+    is:{...result.is,details:{SALE_A:100000,SALE_B:24000}},
+    tb:[...result.tb,{acc:'trade_receivables',op:18000,dr:12000,cr:10000,cl:20000},
+      {acc:'bank_operating',cl:75000},{acc:'cash_on_hand',cl:3000},{acc:'bank_charges',cl:91}],
+  };
+  const schedules = {
+    tradeReceivables:[
+      { customerName:'Private customer id',invoiceDate:'2026-05-01',dueDate:'2026-06-20',amount:'14000',paid:'2000'},
+      { invoiceDate:'2026-06-15',dueDate:'2026-07-10',amount:8000,paid:0},
+    ],
+    otherDebtors:[{type:'PREPAID',amount:'2000'},{type:'DEPOSIT',amount:1500},{type:'RELATED_PARTY',amount:1500}],
+    otherCreditors:[{type:'ACCRUAL',amount:2400},{type:'ADVANCE_RECEIVED',amount:600}],
+    inventoryLedger:[{category:'MERCHANDISE',qty:5,unitCost:4000},{category:'FINISHED_GOODS',qty:2,unitCost:1000}],
+    longTermBorrowings:[{loanType:'TERM_LOAN',openingBalance:30000,drawdown:0,repayment:10000}],
+  };
+  const opts={...base,result:fixture,schedules,bankLabels:{bank_operating:'Operating bank'},
+    profitRules:{SALE_A:{type:'revenue',label:'Equipment sales'},SALE_B:{type:'revenue',label:'Service revenue'}},
+    disclosures:{receivablesComment:{status:'provided',reference:'WP-AR-05',text:'Standard terms are 30 days.',textBm:'Terma biasa ialah 30 hari.'}}};
+  const m = buildStatutoryDraft(opts);
+  const en=renderStatutoryDraftHtml(m), word=renderStatutoryDraftHtml(m,'word');
+  const bm=renderStatutoryDraftHtml(buildStatutoryDraft({...opts,lang:'BM'}));
+  for(const html of [en,word]){
+    assert.match(html,/1–30 days past due: RM 12,000\.00; Not past due: RM 8,000\.00\. Total: RM 20,000\.00/);
+    assert.match(html,/Prepayments: RM 2,000\.00; Deposits paid: RM 1,500\.00; Amounts due from related parties: RM 1,500\.00\. Total: RM 5,000\.00/);
+    assert.match(html,/Opening balance RM 18,000\.00; posted debits RM 12,000\.00; posted credits RM 10,000\.00; closing balance RM 20,000\.00/);
+    assert.match(html,/Standard terms are 30 days\. Source reference: WP-AR-05/);
+    assert.match(html,/Accruals: RM 2,400\.00; Advances received: RM 600\.00/);
+    assert.match(html,/Term loans: RM 20,000\.00/);
+    assert.match(html,/Operating bank: RM 75,000\.00; Cash on hand: RM 3,000\.00/);
+    assert.match(html,/Merchandise: RM 20,000\.00; Finished goods: RM 2,000\.00/);
+    assert.match(html,/Equipment sales: RM 100,000\.00; Service revenue: RM 24,000\.00/);
+    assert.match(html,/href="#note-12"/);
+    assert.doesNotMatch(html,/Private customer id|bank_charges|<table(?:\s|>)/i);
+  }
+  assert.match(bm,/Prabayaran: RM 2,000\.00; Deposit dibayar: RM 1,500\.00/);
+  assert.match(bm,/Terma biasa ialah 30 hari/);
+  assert.deepEqual(get(m,'position','Other receivables'),[5000,4000]);
+  assert.ok(statutoryDraftWorkbookRows(m).at(-1).rows.some(([line])=>line?.includes('Deposits paid: RM 1,500.00')));
+});
+
+test('mismatched or future-dated receivable details are not presented as reconciled or nil', () => {
+  const fixture={...result,bs:{...result.bs,tr:20000,or:5000}};
+  const m=buildStatutoryDraft({...base,result:fixture,schedules:{
+    tradeReceivables:[{invoiceDate:'2026-07-01',dueDate:'2026-07-10',amount:20000,paid:0}],
+    otherDebtors:[{type:'DEPOSIT',amount:3000}],
+  }});
+  const html=renderStatutoryDraftHtml(m);
+  assert.match(html,/Trade receivables ageing: no usable breakdown was supplied/);
+  assert.match(html,/the schedule totals RM 3,000\.00 and does not reconcile to the statement balance of RM 5,000\.00/);
+  assert.doesNotMatch(html,/Not past due: RM 20,000|Deposits paid: RM 3,000/);
+  assert.deepEqual(get(m,'position','Other receivables'),[5000,null]);
+});

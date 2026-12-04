@@ -1,16 +1,68 @@
-# React + Vite
+# Ashcore
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Ashcore is a browser-based workspace for preparing Malaysian financial statement drafts, management reports and tax working papers. Open [Ashcore](https://app.ashcore.my/) using your authorised account, or run the app locally. Use **Sample → Opening → Generate FS** to try the workflow without client data.
 
-Currently, two official plugins are available:
+## 1. Set up the company and reporting period
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+- In **Setup**, enter the legal entity name, registration number and company type. Set the financial year and year-end month. For a new company with a non-standard first reporting period, enter the actual **Reporting Period Start** and **Reporting Period End**.
+- Select the applicable accounting basis. **MFRS** is Malaysia’s full IFRS Accounting Standards equivalent. **MPERS** is a separate framework for qualifying private entities. Selecting a basis does not convert the ledger or verify compliance. The Enterprise workflow produces business accounts rather than company statutory accounts.
+- Use **Save** to download a session JSON and **Load** to reopen it. Keep a separate, securely stored file per company and reporting period. Save before switching workspaces or clearing the current one. Session files can contain confidential transaction, counterparty and tax information; they are not report exports.
 
-## React Compiler
+## 2. Enter the opening position and import statements
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+1. For an existing company, open **Prior FS**. Use **Manual Entry** or **Upload Prior FS**. Review each imported line after **Auto-Map** and compare the totals to the source statements. Apply the prior balances to **Opening** only after verifying the mapping and the balance sheet. In **Opening**, check that the opening trial balance agrees to the final prior-year balances. If the business is new, enter any actual opening amounts rather than fabricating a comparator.
+2. Optionally enter the **prior cash-flow comparative** in **Prior FS**: opening cash, signed operating, investing and financing totals, closing cash and a source reference. Confirm only after reviewing the source. Opening cash plus the three flows must equal closing cash, which must also agree to the prior balance sheet. Missing comparative detail is not treated as zero.
+3. In **Banks**, add the entity's bank accounts. In **Upload**, select the bank and the correct statement month before importing the file. Prefer CSV or Excel where available. For a PDF with selectable text, **Parse PDF Text** is an alternative if direct import does not work. In **Review**, check dates, debit/credit direction, duplicate lines and completeness against the source; don't assume a successful import means the statement reconciles.
+4. In **Classify**, review the proposed categories and correct exceptions. Classify receipts from debtors and payments to suppliers as settlements where appropriate rather than booking the sale or expense a second time. Use **Transfer (Internal)** only for matching movements between the entity’s own accounts; review both sides. Use **Cash** for petty-cash vouchers and distinguish bank-to-cash transfers from income or expenses.
 
-## Expanding the ESLint configuration
+## 3. Post and reconcile before exporting
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+- Use **Subledger** for trade receivables and payables, other debtors and creditors, inventory, fixed assets, cash and bank, and borrowing schedules. Enter actual document and due dates on invoice rows. For a new accrual posting, choose the correct AR/AP posting account; **Schedule only (no posting)** supports reconciliation without posting the invoice again. Record payments separately and check their allocation against the invoices.
+- Use the manual journal section in **Subledger** for supported dated accruals, prepayments, deferrals, corrections or reversals. A supporting schedule or a narrative note is not a substitute for a journal. Enter the closing physical stock count and cost in the inventory schedule. Check PPE movement and depreciation against the asset register.
+- In **Opening**, click **Generate FS**. Trace postings in **JE**, check **TB** and inspect **P&L**, **BS** and **CF**. In **Subledger → Subledger roll-forward**, compare **GL closing** with **Schedule closing**, investigate **Difference**, and resolve unmatched or unsupported postings. Reconcile bank and petty cash to the records and explain any cash-flow difference. Do not plug a difference to make the export pass.
+- In **Tax**, review the year of assessment, eligibility, add-backs and **Capital Allowance Schedule**. Use supported qualifying cost, first qualifying business use, opening tax residual and period-end status. Capital allowance is not accounting depreciation. Check reviewed rates, any overrides and unresolved assets before relying on the estimate.
+- After changing accounting inputs, return to **Opening → Generate FS** before exporting. **Dashboard** is a review view; management budgets and forecasts are not ledger postings.
+
+## 4. Export the report you need
+
+Click **Export** to open the **Export centre**, then choose **English** or **Bahasa Malaysia** and a format:
+
+| Report | Formats | Use |
+| --- | --- | --- |
+| Management accounts | Print / PDF, PowerPoint | Internal financial reporting, ageing and management commentary |
+| Statutory accounts (or Business accounts for Enterprise) | Print / PDF, Excel, Word (.doc), HTML | Review draft of the primary statements and notes for the selected basis |
+| KPI | Print / PDF, Excel | Metric schedule and profit and cash-flow comparisons |
+| Dashboard | Print / PDF | Printable snapshot of the dashboard cards, charts and ratios; not the management planning schedule |
+| Tax computation | Print / PDF, Excel | Malaysian tax calculation and capital-allowance working paper |
+
+**Print / PDF** opens a preview. Use its print option, then choose **Save as PDF** in the browser print dialog.
+
+### Prepare the statutory draft
+
+1. Open **Setup → Statutory disclosure notes**, or choose **Review disclosure notes** in the statutory export group. Enter factual wording with a short supporting reference for the current entity, reporting period and framework. Add Bahasa Malaysia wording where available. Use **Explicitly assessed: none identified** only for topics actually reviewed and supported; leave unreviewed matters pending. Preparer wording and comments are not independently verified.
+2. The formal draft includes a cover, contents, four primary statements and numbered notes with references. Ledger amounts remain authoritative: the note breakdown uses supporting schedule detail only where it is classified and reconciles to the posted balances. For example:
+   - **Note 5**: trade and other receivables, including deposits, prepayments, advances or related-party amounts where explicitly classified.
+   - **Note 6**: trade and other payables broken down by supported classes.
+   - **Note 11**: named bank accounts and petty cash from the posted ledger. Review any unmapped or unmatched sources rather than allocating them by guesswork.
+   - Inventory categories and detailed profit-and-loss lines are shown where supported by the closing stock records and posted accounts.
+3. Read the unresolved items before circulation. Missing, unsupported or unmatched detail is flagged rather than silently reported as nil. Add sourced comments for accounting policies, going concern, commitments, contingencies, loans, related parties and other relevant disclosures. Review comparative statements, class-level asset movements, tax-rate reconciliation, deferred tax and any OCI or other requirements that the workspace does not establish.
+
+A statutory export is a **draft for review**, not an audited, approved or filing-ready statement. Ashcore does not establish MFRS/IFRS or MPERS compliance or submit SSM MBRS/XBRL. Its tax working paper is an estimate for review; the app does not submit e-C or MITRS. Keep source records and obtain the appropriate accounting, tax and statutory review before issue or submission.
+
+## Run or test locally
+
+Use Node.js 22.12 or later and npm.
+
+```sh
+npm ci
+npm run dev
+npm test
+```
+
+Open the local URL printed by Vite. To build without overwriting the checked-in GitHub Pages output, run:
+
+```sh
+npm run build -- --outDir /tmp/ashcore-build
+```
+
+The default `npm run build` replaces the generated site in `docs/`. See [release checks](RELEASE-CHECKLIST.md) and the [Year 4 regression scenarios](YEAR4-RETEST.md) for verification guidance.

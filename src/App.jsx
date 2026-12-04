@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import { buildTaxWorkingPaper, renderTaxWorkingPaperHtml, taxWorkingPaperWorkbookRows } from './taxWorkingPaper.js';
 import ManagementPlanning from './ManagementPlanning.jsx';
 import FinancialDashboard from './FinancialDashboard.jsx';
+import { renderDashboardExportHtml } from './dashboardExport.js';
 import ExportCentre from './ExportCentre.jsx';
 import StatutoryDisclosureEditor from './StatutoryDisclosureEditor.jsx';
 import { disclosureScope, emptyDisclosureEntry, verifiedDisclosureEntries } from './disclosureNotes.js';
@@ -15,7 +16,7 @@ const EMPTY_SME_REVIEW = { confirmed: false, incorporatedResident: false, groupC
 
 import { getCaBasisPeriod, nonnegativeNumber, summariseCapitalAllowance } from './capitalAllowance.js';
 import { belongsToStatement, planStatementImport } from './bankImport.js';
-import { ledgerCode, chartLabelMap, closingTrialBalance, priorOpeningBalances, clearSettlementHint } from './ledgerAccounts.js';
+import { ledgerCode, chartLabelMap, closingTrialBalance, priorOpeningBalances, clearSettlementHint, namedBankKey } from './ledgerAccounts.js';
 import { cashTransferCandidates, isPettyCashVoucher, matchCashTransfers, matchedCashTransferJournal } from './cashTransfers.js';
 import { calculateOpenItemAgeing } from './reportControls.js';
 import './priorFinancialStatements.css';
@@ -2370,7 +2371,7 @@ export default function App() {
   const addInventoryItem = () => {
     const id = `inv_${Date.now()}`;
     setInventoryLedger(prev => [...prev, { 
-      id, itemCode: '', description: '', qty: 0, unitCost: 0, category: 'Raw Materials' 
+      id, itemCode: '', description: '', qty: 0, unitCost: 0, category: ''
     }]);
   };
   
@@ -4083,6 +4084,10 @@ export default function App() {
       priorCashVerified, priorCashFlow,
       companyName, companyRegNo, companyType, standard: accountingStandard, lang,
       disclosures: currentStatutoryDisclosures,
+      schedules: {tradeReceivables, tradePayables, otherDebtors, otherCreditors, inventoryLedger,
+        shortTermBorrowings, longTermBorrowings},
+      bankLabels: Object.fromEntries(banks.map(bank => [namedBankKey(bank.name), bank.name])),
+      profitRules: FSEngine.rules,
       ppeRegister: ppeRegister.map(asset => {
         const depreciation = calculatePPEDepreciation(asset);
         return {category:asset.category,label:PPE_CATEGORIES[asset.category]?.label,acquisitionDate:asset.acquisitionDate,
@@ -5031,6 +5036,17 @@ export default function App() {
       previewReport(generateFullFS(lang));
     }
   };
+  const dashboardOptions = () => {
+    const standardPeriod = getReportingPeriod({ currentYear, financialYearEnd, isNewCompany: false });
+    const comparable = !!bankReportingPeriod && bankReportingPeriod.start === standardPeriod?.start
+      && bankReportingPeriod.end === standardPeriod?.end;
+    return {result:res, company:companyName, period:managementPeriodLabel(bankReportingPeriod),
+      year:currentYear, priorYear:priorFSYear, comparable, reportsCurrent,
+      priorIncome:priorManagementAvailable(priorISItems), priorBalance:priorManagementAvailable(priorBSItems)};
+  };
+  const exportDashboardPdf = (lang = 'EN') => {
+    if (reportsCurrent) previewReport(renderDashboardExportHtml({...dashboardOptions(),lang}));
+  };
   const exportKpiReport = (format, lang) => {
     if (!reportsCurrent) return;
     const model = kpiReportData({result:res,hasPrior:priorManagementAvailable(priorISItems),companyName,
@@ -5719,7 +5735,7 @@ export default function App() {
       {showExportModal && reportsCurrent && (
         <ExportCentre framework={statutoryDraftFramework(accountingStandard, companyType)}
           onClose={() => setShowExportModal(false)} onManage={exportManagementReport}
-          onStatutory={exportStatutoryReport} onKpi={exportKpiReport} onTax={exportTaxComputation}
+          onStatutory={exportStatutoryReport} onKpi={exportKpiReport} onTax={exportTaxComputation} onDashboardPdf={exportDashboardPdf}
           onDisclosures={noteScope ? () => {
             setShowExportModal(false);
             setTab('setup');
@@ -8125,15 +8141,24 @@ export default function App() {
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No inventory items. Click "+ Add Item" to add.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr 50px 60px 70px 20px', gap: 4, padding: '4px 6px', background: 'rgba(52,211,153,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Code</span><span>Description</span><span>Qty</span><span>Unit Cost</span><span>Total</span><span></span>
+                      <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr 100px 50px 60px 70px 20px', gap: 4, padding: '4px 6px', background: 'rgba(52,211,153,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                        <span>Code</span><span>Description</span><span>Category</span><span>Qty</span><span>Unit Cost</span><span>Total</span><span></span>
                       </div>
                       {inventoryLedger.map((item, i) => {
                         const total = (parseFloat(item.qty) || 0) * (parseFloat(item.unitCost) || 0);
                         return (
-                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '60px 1fr 50px 60px 70px 20px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '60px 1fr 100px 50px 60px 70px 20px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                             <input value={item.itemCode} onChange={e => updateInventoryItem(item.id, 'itemCode', e.target.value)} placeholder="SKU" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
                             <input value={item.description} onChange={e => updateInventoryItem(item.id, 'description', e.target.value)} placeholder="Item name" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <select aria-label="Inventory category" value={item.category || ''} onChange={e => updateInventoryItem(item.id, 'category', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 9 }}>
+                              <option value="">Unclassified</option>
+                              <option value="MERCHANDISE">Merchandise</option>
+                              <option value="RAW_MATERIALS">Raw materials</option>
+                              <option value="WORK_IN_PROGRESS">Work in progress</option>
+                              <option value="FINISHED_GOODS">Finished goods</option>
+                              <option value="CONSUMABLES">Consumables</option>
+                              {item.category && !['MERCHANDISE','RAW_MATERIALS','WORK_IN_PROGRESS','FINISHED_GOODS','CONSUMABLES'].includes(item.category) && <option value={item.category}>{item.category}</option>}
+                            </select>
                             <input type="number" value={item.qty} onChange={e => updateInventoryItem(item.id, 'qty', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             <input type="number" value={item.unitCost} onChange={e => updateInventoryItem(item.id, 'unitCost', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#34d399' }}>{fmt(total).replace('MYR', '')}</span>
@@ -8141,7 +8166,7 @@ export default function App() {
                           </div>
                         );
                       })}
-                      <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr 50px 60px 70px 20px', gap: 4, padding: '6px', background: 'rgba(52,211,153,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '60px 1fr 100px 50px 60px 70px 20px', gap: 4, padding: '6px', background: 'rgba(52,211,153,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
                         <span></span><span>TOTAL</span><span></span><span></span>
                         <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(subledgerTotals.inventory).replace('MYR', '')}</span>
                         <span></span>
@@ -8276,6 +8301,8 @@ export default function App() {
                             <option value="DEPOSIT">Deposit</option>
                             <option value="PREPAID">Prepaid</option>
                             <option value="ADVANCE">Advance</option>
+                            <option value="LOAN_RECEIVABLE">Loan receivable</option>
+                            <option value="RELATED_PARTY">Due from related parties</option>
                             <option value="OTHER">Other</option>
                           </select>
                           <input type="number" value={item.amount} onChange={e => updateOtherDebtor(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
@@ -8313,6 +8340,7 @@ export default function App() {
                             <option value="ACCRUAL">Accrual</option>
                             <option value="DEPOSIT_RECEIVED">Deposit Received</option>
                             <option value="ADVANCE_RECEIVED">Advance Received</option>
+                            <option value="RELATED_PARTY">Due to related parties</option>
                             <option value="OTHER">Other</option>
                           </select>
                           <input type="number" value={item.amount} onChange={e => updateOtherCreditor(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
@@ -10677,18 +10705,12 @@ export default function App() {
         {/* ============================================ */}
         {/* DASHBOARD TAB */}
         {/* ============================================ */}
-        {tab === 'dashboard' && res && (() => {
-          const standardPeriod = getReportingPeriod({ currentYear, financialYearEnd, isNewCompany: false });
-          const comparable = !!bankReportingPeriod && bankReportingPeriod.start === standardPeriod?.start
-            && bankReportingPeriod.end === standardPeriod?.end;
-          return <FinancialDashboard result={res} company={companyName} period={managementPeriodLabel(bankReportingPeriod)}
-            year={currentYear} priorYear={priorFSYear} comparable={comparable} reportsCurrent={reportsCurrent}
-            priorIncome={priorManagementAvailable(priorISItems)} priorBalance={priorManagementAvailable(priorBSItems)}
-            navigate={setTab}>
+        {tab === 'dashboard' && res && (
+          <FinancialDashboard {...dashboardOptions()} onDashboardPdf={exportDashboardPdf} navigate={setTab}>
             <ManagementPlanning months={reportingPeriodMonths(bankReportingPeriod)} plan={managementPlan}
               setPlan={setManagementPlan} annualRevenue={res.is.rev} annualPbt={res.is.pbt} />
-          </FinancialDashboard>;
-        })()}
+          </FinancialDashboard>
+        )}
       </main>
 
       <footer style={{ padding: '12px 20px', borderTop: '1px solid rgba(75,85,99,0.2)', textAlign: 'center', color: '#6b7280', fontSize: 10 }}>
