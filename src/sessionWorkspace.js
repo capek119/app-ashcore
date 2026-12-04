@@ -1,3 +1,4 @@
+import { normalizeDisclosureWorkspace } from './disclosureNotes.js';
 import { normalizePriorCashDraft } from './statutoryDraft.js';
 import { validateSessionCollections } from './reportControls.js';
 import { strictCalendarDate } from './reportingPeriod.js';
@@ -81,6 +82,7 @@ export function normalizeWorkspace(data, {
   out.currentYear = fiscalYear('currentYear', year);
   out.priorFSYear = fiscalYear('priorFSYear', out.currentYear - 1);
   out.priorCashFlow = normalizePriorCashDraft(data.priorCashFlow);
+  out.statutoryDisclosures = normalizeDisclosureWorkspace(data.statutoryDisclosures);
   const fiscalMonth = data.financialYearEnd == null || data.financialYearEnd === '' ? 12 : Number(data.financialYearEnd);
   requireValue(Number.isInteger(fiscalMonth) && fiscalMonth >= 1 && fiscalMonth <= 12 &&
     !['object', 'boolean'].includes(typeof (data.financialYearEnd ?? 12)), 'financialYearEnd');

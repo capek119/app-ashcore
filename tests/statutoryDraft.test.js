@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildStatutoryDraft, priorFinancialEvidence, renderStatutoryDraftHtml, statutoryDraftWorkbookRows } from '../src/statutoryDraft.js';
+import { buildStatutoryDraft, priorFinancialEvidence, renderStatutoryDraftHtml, statutoryDraftFramework, statutoryDraftWorkbookRows } from '../src/statutoryDraft.js';
 
 const result = {
   is: { rev:124000, cos:69000, gp:55000, adm:22000, oi:0, oe:0, fin:3000,
@@ -85,4 +85,75 @@ test('reviewed prior cash summary requires signed reconciliation and a sourced m
   assert.equal(buildStatutoryDraft({...base,priorCashFlow:{...priorCashFlow,closingCash:81000}}),null);
   assert.equal(buildStatutoryDraft({...base,priorCashVerified:false,priorCashFlow}),null);
   assert.equal(buildStatutoryDraft({...base,priorCashFlow:{...priorCashFlow,priorYear:2024}}),null);
+});
+
+test('MFRS, MPERS and unverified/enterprise reporting bases are distinguished in all exports', () => {
+  assert.equal(statutoryDraftFramework('MFRS', 'SDN_BHD').key, 'MFRS');
+  assert.equal(statutoryDraftFramework('MFRS', 'BERHAD').key, 'MFRS');
+  assert.equal(statutoryDraftFramework('MPERS', 'SDN_BHD').key, 'MPERS');
+  assert.equal(statutoryDraftFramework('MPERS', 'BERHAD').key, 'unconfirmed');
+  assert.equal(statutoryDraftFramework('MPERS-Micro', 'SDN_BHD').key, 'unconfirmed');
+  assert.equal(statutoryDraftFramework('', 'SDN_BHD').key, 'unconfirmed');
+  assert.equal(statutoryDraftFramework('MFRS', 'ENTERPRISE').key, 'not-applicable');
+  const mfrs = buildStatutoryDraft({...base, standard:'MFRS'});
+  const html = renderStatutoryDraftHtml(mfrs);
+  assert.match(html, /MFRS \(IFRS Accounting Standards equivalent\)/);
+  assert.match(html, /An MFRS\/IFRS compliance statement is not provided/);
+  assert.doesNotMatch(html, /prepared in accordance with/);
+  assert.match(renderStatutoryDraftHtml(mfrs, 'word'), /MFRS \(IFRS Accounting Standards equivalent\)/);
+  assert.deepEqual(statutoryDraftWorkbookRows(mfrs)[0].rows[4], [mfrs.basisLabel]);
+  const mpersBm = buildStatutoryDraft({...base, lang:'BM'});
+  assert.match(renderStatutoryDraftHtml(mpersBm), /Ia bukan IFRS penuh/);
+  const unconfirmed = buildStatutoryDraft({...base, standard:'MPERS-Micro'});
+  assert.match(renderStatutoryDraftHtml(unconfirmed), /Reporting framework not confirmed/);
+  const business = buildStatutoryDraft({...base, standard:'MFRS', companyType:'ENTERPRISE'});
+  assert.match(renderStatutoryDraftHtml(business), /Business accounts only/);
+  assert.doesNotMatch(renderStatutoryDraftHtml(business), /Accounting Standards equivalent|Directors’ report/);
+});
+
+test('MFRS statutory notes extract posted PPE and tax balances and attribute checked disclosures', () => {
+  const disclosed = { ...result,
+    bs: {...result.bs, tr:20000, or:2500, inv:12000, tp:8000, op:4000, borr:15000, ltBorr:0, taxPrepaid:0, defTax:0},
+    tb: [...result.tb,
+      {acc:'fixed_asset',op:60000,dr:20000,cr:0,cl:80000},
+      {acc:'accumulated_depreciation',op:-18000,dr:0,cr:8000,cl:-26000},
+      {acc:'tax_expense',op:0,dr:3900,cr:0,cl:3900},
+    ],
+  };
+  const disclosures = {
+    goingConcern: {status:'provided',text:'Funding under review <avoid markup>.',textBm:'Pembiayaan sedang disemak.',reference:'Forecast A1'},
+    commitments: {status:'none',reference:'Minutes A2'},
+    contingencies: {status:'none',reference:''},
+    loanSecurity: {status:'provided',text:'Specific collateral from the facility agreement.',reference:'Loan A3'},
+    relatedParties: {status:'pending',text:'Do not emit pending text.',reference:'Pending ref'},
+    deferredTax: {status:'not-applicable',text:'No temporary differences identified by preparer.',reference:'Tax A4'},
+    approval: {status:'none',reference:'No approval'},
+  };
+  const m = buildStatutoryDraft({...base,standard:'MFRS',result:disclosed,disclosures});
+  const noteRow = label => m.notes.flatMap(n=>n.rows??[]).find(x=>x.label===label)?.values;
+  assert.deepEqual(noteRow('Opening as posted'),[60000,-18000,42000]);
+  assert.deepEqual(noteRow('Posted debit movements'),[20000,0,20000]);
+  assert.deepEqual(noteRow('Posted credit movements'),[0,-8000,-8000]);
+  assert.deepEqual(noteRow('Closing as reported'),[80000,-26000,54000]);
+  assert.deepEqual(noteRow('Current tax expense / (credit) posted to current tax account'),[3900,null]);
+  assert.deepEqual(noteRow('Deferred tax expense / (credit) posted to deferred tax account'),[null,null]);
+  assert.deepEqual(noteRow('Trade receivables'),[20000,null]);
+  const html = renderStatutoryDraftHtml(m);
+  assert.match(html,/pre-2027 periods ordinarily starts with MFRS 101 \/ IAS 1/);
+  assert.match(html,/Funding under review &lt;avoid markup&gt;/);
+  assert.match(html,/Commitments: Preparer reported no items after review. .*Minutes A2/);
+  assert.match(html,/Provisions and contingent liabilities or assets: Not supplied/);
+  assert.match(html,/Recorded effective tax rate.*13\.00%/);
+  assert.match(html,/Authorisation process \/ supporting records: Not supplied/);
+  assert.match(html,/Evidence outstanding before issue/);
+  assert.doesNotMatch(html,/Do not emit pending text|Pending ref/);
+  const bmp = renderStatutoryDraftHtml(buildStatutoryDraft({...base,lang:'BM',standard:'MFRS',result:disclosed,disclosures}));
+  assert.match(bmp,/Pembiayaan sedang disemak/);
+  assert.match(bmp,/Teks asal penyedia; tidak diterjemahkan/);
+  assert.doesNotMatch(bmp,/Funding under review/);
+  const notes = statutoryDraftWorkbookRows(m).find(s=>s.name==='Notes').rows;
+  assert.deepEqual(notes.find(row=>row[0]==='Opening as posted'),['Opening as posted',60000,-18000,42000]);
+  const future = renderStatutoryDraftHtml(buildStatutoryDraft({...base,standard:'MFRS',period:{start:'2027-01-01',end:'2027-12-31'}}));
+  assert.match(future,/MFRS 18 \/ IFRS 18 applies for annual periods/);
+  assert.match(future,/has not implemented or validated/);
 });

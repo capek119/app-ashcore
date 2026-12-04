@@ -1,0 +1,95 @@
+/* Keep native controls legible against the Prior FS dark surfaces,
+   regardless of the OS appearance or saved autofill styling. */
+.prior-financial-statements {
+  --prior-fg: #f1f5f9;
+  --prior-muted: #bdc9da;
+  --prior-surface: #1c2738;
+  --prior-field: #111b2a;
+  --prior-boundary: #7185a2;
+  --prior-focus: #a5c9ff;
+  color: var(--prior-fg);
+  color-scheme: dark;
+}
+
+.prior-financial-statements :is(input:not([type="file"], [type="checkbox"]), textarea, select) {
+  color: var(--prior-fg);
+  background: var(--prior-field);
+  border: 1px solid var(--prior-boundary);
+  border-radius: 6px;
+  caret-color: var(--prior-fg);
+  min-width: 0;
+}
+
+.prior-financial-statements :is(input, textarea)::placeholder {
+  color: var(--prior-muted);
+  opacity: 1;
+}
+
+.prior-financial-statements input[type="number"] {
+  font-variant-numeric: tabular-nums;
+}
+
+.prior-financial-statements select option {
+  color: var(--prior-fg);
+  background: var(--prior-field);
+}
+
+.prior-financial-statements :is(input, textarea, select):autofill,
+.prior-financial-statements :is(input, textarea, select):-webkit-autofill {
+  -webkit-text-fill-color: var(--prior-fg);
+  box-shadow: 0 0 0 1000px var(--prior-field) inset;
+}
+
+.prior-financial-statements :is(input, textarea, select):focus,
+.prior-financial-statements button:focus-visible {
+  outline: 2px solid var(--prior-focus);
+  outline-offset: 2px;
+}
+
+.prior-financial-statements input[type="checkbox"] {
+  accent-color: #a5c9ff;
+}
+
+.prior-financial-statements input[type="file"] {
+  font: inherit;
+  color: var(--prior-fg);
+  max-width: 100%;
+}
+
+.prior-financial-statements input[type="file"]::file-selector-button {
+  color: var(--prior-fg);
+  background: #293a53;
+  border: 1px solid var(--prior-boundary);
+  border-radius: 6px;
+  padding: 5px 9px;
+  margin-inline-end: 8px;
+  cursor: pointer;
+}
+
+.prior-financial-statements .prior-fs-mode {
+  color: var(--prior-fg);
+  background: var(--prior-field);
+  border: 1px solid var(--prior-boundary);
+  border-radius: 6px;
+  padding: 6px 16px;
+  font-size: 12px;
+}
+
+.prior-financial-statements .prior-fs-mode[aria-pressed="true"] {
+  color: #eff4ff;
+  background: #354b77;
+  border-color: #9bb6ed;
+  font-weight: 700;
+}
+
+.prior-financial-statements .prior-fs-statements-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 800px) {
+  .prior-financial-statements .prior-fs-statements-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

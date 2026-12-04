@@ -1,6 +1,12 @@
 import React, { useState, useRef } from 'react';
 import * as XLSX from 'xlsx';
+import { buildTaxWorkingPaper, renderTaxWorkingPaperHtml, taxWorkingPaperWorkbookRows } from './taxWorkingPaper.js';
 import ManagementPlanning from './ManagementPlanning.jsx';
+import FinancialDashboard from './FinancialDashboard.jsx';
+import ExportCentre from './ExportCentre.jsx';
+import StatutoryDisclosureEditor from './StatutoryDisclosureEditor.jsx';
+import { disclosureScope, emptyDisclosureEntry, verifiedDisclosureEntries } from './disclosureNotes.js';
+import { kpiReportData, kpiWorkbookRows, renderKpiReport } from './kpiExport.js';
 import { annualActualCheck, cashOutlook, growthFromPositiveBase, moneyValue, monthlyComparison } from './managementPlanning.js';
 import { RESIDENT_RATE_TABLE, verifiedResidentYear, residentTax, smeEligibility, nonNegative, depreciationAddBack, splitAllowance, personalRebates } from './taxControls.js';
 
@@ -12,7 +18,8 @@ import { belongsToStatement, planStatementImport } from './bankImport.js';
 import { ledgerCode, chartLabelMap, closingTrialBalance, priorOpeningBalances, clearSettlementHint } from './ledgerAccounts.js';
 import { cashTransferCandidates, isPettyCashVoucher, matchCashTransfers, matchedCashTransferJournal } from './cashTransfers.js';
 import { calculateOpenItemAgeing } from './reportControls.js';
-import { buildStatutoryDraft, newPriorCashDraft, priorFinancialEvidence, renderStatutoryDraftHtml, statutoryDraftWorkbookRows, verifyPriorCashFlow } from './statutoryDraft.js';
+import './priorFinancialStatements.css';
+import { buildStatutoryDraft, newPriorCashDraft, priorFinancialEvidence, renderStatutoryDraftHtml, statutoryDraftFramework, statutoryDraftWorkbookRows, verifyPriorCashFlow } from './statutoryDraft.js';
 
 import { documentPostings, inventoryPosting, controlDifferences, pair, moneyRound } from './accrualPostings.js';
 import { excelBankSheetToCsv, findOutOfPeriodTransactions, getReportingPeriod, parseBankPostedDate, reportingPeriodMonths } from './reportingPeriod.js';
@@ -107,8 +114,8 @@ const COMPANY_TYPES = {
   },
   ENTERPRISE: { 
     name: 'Enterprise (Sole Prop/Partnership)', 
-    standard: 'MPERS-Micro', 
-    fullStandard: 'MPERS for Micro Entities',
+    standard: '',
+    fullStandard: 'Business accounts (not company statutory accounts)',
     // MAA FIX-5: Added 30% tier for income >RM2,000,000 (YA2023)
     taxInfo: 'Personal Tax Rates (0-30%)',
     calcTax: profit => residentTax(profit).grossTax
@@ -1462,7 +1469,7 @@ export default function App() {
   const [companyName, setCompanyName] = useState('');
   const [companyRegNo, setCompanyRegNo] = useState('');
   const [financialYearEnd, setFinancialYearEnd] = useState('12'); // Month (1-12)
-  const [accountingStandard, setAccountingStandard] = useState(''); // MFRS, MPERS, MPERS-Micro
+  const [accountingStandard, setAccountingStandard] = useState(''); // MFRS or MPERS for companies
   const [txs, setTxs] = useState([]);
   const [cashTxs, setCashTxs] = useState([]); // Cash voucher transactions (petty cash)
   const [classifyFilter, setClassifyFilter] = useState('ALL'); // Filter for classify page
@@ -1534,6 +1541,7 @@ export default function App() {
   // Adjustment Log - Track changes between snapshots
   const [adjustmentLog, setAdjustmentLog] = useState([]);
   const [manualJournals, setManualJournals] = useState([]);
+  const [statutoryDisclosures,setStatutoryDisclosures] = useState({scope:'',entries:{}});
   const [journalForm, setJournalForm] = useState({ date: '', ref: '', desc: '', amount: '', debit: '', credit: '' });
   const [adjustmentForm, setAdjustmentForm] = useState({
     periodLabel: '',
@@ -1554,15 +1562,14 @@ export default function App() {
   
   // Accounting Standards options
   const ACCOUNTING_STANDARDS = {
-    'MFRS': { name: 'MFRS', fullName: 'Malaysian Financial Reporting Standards', desc: 'Full IFRS-equivalent standards for public companies' },
-    'MPERS': { name: 'MPERS', fullName: 'Malaysian Private Entities Reporting Standard', desc: 'Simplified standards for private entities' },
-    'MPERS-Micro': { name: 'MPERS for Micro Entities', fullName: 'MPERS for Micro Entities', desc: 'Simplified standards for micro entities' },
+    'MFRS': { name: 'MFRS', fullName: 'Malaysian Financial Reporting Standards', desc: 'Malaysia’s full IFRS Accounting Standards equivalent' },
+    'MPERS': { name: 'MPERS', fullName: 'Malaysian Private Entities Reporting Standard', desc: 'Separate framework for qualifying private entities; not full IFRS' },
   };
   
   // Get default standard based on company type
   const getDefaultStandard = (type) => {
     if (type === 'BERHAD') return 'MFRS';
-    if (type === 'ENTERPRISE') return 'MPERS-Micro';
+    if (type === 'ENTERPRISE') return '';
     return 'MPERS';
   };
   
@@ -1570,8 +1577,8 @@ export default function App() {
   const baseConfig = COMPANY_TYPES[companyType];
   const config = baseConfig ? {
     ...baseConfig,
-    standard: accountingStandard || baseConfig.standard,
-    fullStandard: accountingStandard ? ACCOUNTING_STANDARDS[accountingStandard]?.fullName : baseConfig.fullStandard,
+    standard: statutoryDraftFramework(accountingStandard, companyType).label,
+    fullStandard: statutoryDraftFramework(accountingStandard, companyType).label,
   } : null;
   
   // Financial year end display helper
@@ -1888,6 +1895,17 @@ export default function App() {
   const bankReportingPeriod = getReportingPeriod({
     currentYear, financialYearEnd, isNewCompany, reportingPeriodStart, reportingPeriodEnd,
   });
+  const selectedDisclosureFramework = statutoryDraftFramework(accountingStandard, companyType);
+  const noteScope = selectedDisclosureFramework.statutoryCompany && ['MFRS','MPERS'].includes(selectedDisclosureFramework.key)
+    ? disclosureScope(companyRegNo, companyName, bankReportingPeriod, selectedDisclosureFramework.key) : '';
+  const currentStatutoryDisclosures = verifiedDisclosureEntries(statutoryDisclosures, noteScope);
+  const updateStatutoryDisclosure = (key, field) => {
+    if (!noteScope) return;
+    setStatutoryDisclosures(previous => {
+      const entries = previous.scope === noteScope ? previous.entries : {};
+      return {scope:noteScope,entries:{...entries,[key]:{...emptyDisclosureEntry(),...entries[key],...field}}};
+    });
+  };
   const bankUploadMonths = [...new Set(reportingPeriodMonths(bankReportingPeriod).map(item => item.name))];
   const bankUploadMonthLabel = month => reportingPeriodMonths(bankReportingPeriod)
     .filter(item => item.name === month).map(item => item.label).join(' / ');
@@ -4062,7 +4080,8 @@ export default function App() {
       priorIncome: priorFinancialEvidence(priorISItems),
       priorBalance: priorFinancialEvidence(priorBSItems),
       priorCashVerified, priorCashFlow,
-      companyName, companyRegNo, companyType, standard: config?.standard, lang,
+      companyName, companyRegNo, companyType, standard: accountingStandard, lang,
+      disclosures: currentStatutoryDisclosures,
     });
   };
   const generateFullFS = (lang = 'EN') => {
@@ -4968,32 +4987,6 @@ export default function App() {
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Draft Excel file ${fileName} downloaded` }]);
   };
 
-  // Generate PDF - opens in new window for printing
-  const generatePDF = (lang) => {
-    console.log('generatePDF called, lang:', lang, 'res:', res);
-    
-    if (!res) {
-      alert('Please generate financial statements first!\n\nGo to Review tab and click "Generate FS" button.');
-      setShowExportModal(false);
-      return;
-    }
-    
-    const html = generateFullFS(lang);
-    console.log('generateFullFS returned:', html ? 'HTML content (' + html.length + ' chars)' : 'null');
-    
-    if (!html) {
-      alert('Failed to generate financial statements. Please try again.');
-      setShowExportModal(false);
-      return;
-    }
-    
-    // Show preview modal with print/download options
-    setPreviewContent(html);
-    setPreviewType('pdf');
-    setShowExportModal(false);
-    setLogs(prev => [...prev, { t: 'ok', m: '✓ PDF preview ready. Click "Print to PDF" or use Ctrl+P.' }]);
-  };
-  
   // Download the same HTML used by the draft PDF preview.
   const exportFullFS = (lang) => {
     const html = generateFullFS(lang);
@@ -5002,6 +4995,88 @@ export default function App() {
     downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), filename);
     setShowExportModal(false);
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Draft FS HTML downloaded (${lang})` }]);
+  };
+
+  const previewReport = (html) => {
+    if (!html) return;
+    setPreviewContent(html);
+    setPreviewType('pdf');
+    setShowExportModal(false);
+  };
+  const exportManagementReport = (format, lang) => {
+    if (!reportsCurrent) return;
+    if (format === 'pptx') {
+      const model = buildManagementPackModel({ lang });
+      if (model) { setShowExportModal(false); generateManagementPackPPTX(model, lang); }
+    } else previewReport(generateManagementAccountsHtml(lang));
+  };
+  const exportStatutoryReport = (format, lang) => {
+    if (!reportsCurrent) return;
+    if (format === 'xlsx') return generateExcelFS(lang);
+    if (format === 'html') return exportFullFS(lang);
+    if (format === 'word') {
+      const html = generateProfessionalWordDoc(lang);
+      if (!html) return;
+      const name = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_');
+      downloadBlob(new Blob([html], {type:'application/msword'}), `${name}_FS_${currentYear}_${lang}.doc`);
+      setShowExportModal(false);
+    } else {
+      previewReport(generateFullFS(lang));
+    }
+  };
+  const exportKpiReport = (format, lang) => {
+    if (!reportsCurrent) return;
+    const model = kpiReportData({result:res,hasPrior:priorManagementAvailable(priorISItems),companyName,
+      period:managementPeriodLabel(bankReportingPeriod), currentYear, priorYear:priorFSYear,lang});
+    if (format === 'xlsx') {
+      const book = XLSX.utils.book_new();
+      const sheet = XLSX.utils.aoa_to_sheet(kpiWorkbookRows(model));
+      sheet['!cols'] = [{wch:53},{wch:26},{wch:23}];
+      XLSX.utils.book_append_sheet(book,sheet,'KPI');
+      const name = (companyName || 'Ashcore').replace(/[^a-zA-Z0-9]/g, '_');
+      if (!downloadXlsx(book,`${name}_KPI_${currentYear}_${lang}.xlsx`)) { alert('The KPI workbook could not be downloaded.'); return; }
+      setShowExportModal(false);
+    } else previewReport(renderKpiReport(model));
+  };
+
+  const exportTaxComputation = (format, lang = 'EN') => {
+    if (!reportsCurrent) {
+      alert('Regenerate financial statements before exporting the tax working paper.');
+      return;
+    }
+    const model = buildTaxWorkingPaper({
+      lang, companyName, companyRegNo, companyType, enterpriseTaxProfile, year: currentYear,
+      reportingPeriod: bankReportingPeriod, basis: getCaPeriod(), result: res, ca: getCapitalAllowanceSummary(),
+      taxSettings, smeQualified, smeReview, paidUpCapital, grossBusinessIncome,
+    });
+    if (!model) {
+      alert('Tax computation is unavailable. Review tax settings and regenerate the financial statements.');
+      return;
+    }
+    try {
+      if (format === 'print') {
+        setPreviewContent(renderTaxWorkingPaperHtml(model));
+        setPreviewType('pdf');
+      } else if (format === 'xlsx') {
+        const wb = XLSX.utils.book_new();
+        for (const { name, rows } of taxWorkingPaperWorkbookRows(model)) {
+          const sheet = XLSX.utils.aoa_to_sheet(rows);
+          const review = name.startsWith('Review') || name.startsWith('Semakan');
+          sheet['!cols'] = Array.from({ length: Math.max(...rows.map(row => row.length)) }, (_, i) =>
+            ({ wch: review ? (i ? 65 : 90) : (i ? (i > 4 ? 17 : 25) : 48) }));
+          for (const [address, cell] of Object.entries(sheet)) if (address[0] !== '!' && cell.t === 'n') cell.z = '#,##0.00;[Red](#,##0.00)';
+          XLSX.utils.book_append_sheet(wb, sheet, name);
+        }
+        const safeEntity = (companyName || 'Ashcore').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 65);
+        const filename = `${safeEntity}_YA${currentYear}_Tax_Working_Paper_${lang}.xlsx`;
+        downloadBlob(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })],
+          { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), filename);
+      } else return;
+      setShowExportModal(false);
+    } catch (err) {
+      console.error('Tax working paper export failed', err);
+      alert('The tax working paper could not be exported. No filing was submitted.');
+    }
   };
 
   const exp = () => {
@@ -5405,6 +5480,7 @@ export default function App() {
       currentYear,
       priorFSYear,
       priorCashFlow,
+      statutoryDisclosures,
       // V10: New company workflow
       isNewCompany,
       incorporationDate,
@@ -5485,6 +5561,7 @@ export default function App() {
     setCurrentYear(data.currentYear);
     setPriorFSYear(data.priorFSYear);
     setPriorCashFlow(data.priorCashFlow);
+    setStatutoryDisclosures(data.statutoryDisclosures);
     setIsNewCompany(data.isNewCompany);
     setIncorporationDate(data.incorporationDate);
     setReportingPeriodStart(data.reportingPeriodStart);
@@ -5633,405 +5710,26 @@ export default function App() {
       
       {/* Export Modal */}
       {showExportModal && reportsCurrent && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-          <div style={{ background: 'linear-gradient(145deg, #1f2937, #111827)', borderRadius: 16, border: '1px solid rgba(75,85,99,0.3)', padding: 24, maxWidth: 520, width: '90%', maxHeight: '90vh', overflowY: 'auto' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 100 100">
-                  <circle cx="50" cy="50" r="46" fill="none" stroke="#1a1a2e" strokeWidth="7"/>
-                  <circle cx="50" cy="50" r="28" fill="#E85525"/>
-                  <circle cx="50" cy="50" r="11" fill="#fff"/>
-                </svg>
-                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>
-                  <span style={{ color: '#E85525' }}>ash</span>core <span style={{ fontWeight: 400, fontSize: 13, color: '#9ca3af' }}>Export Centre</span>
-                </h3>
-              </div>
-              <button onClick={() => setShowExportModal(false)} style={{ background: 'none', border: 'none', color: '#9ca3af', fontSize: 20, cursor: 'pointer' }}>×</button>
-            </div>
-
-            {/* Management Accounts Export — NEW PRIMARY OPTION */}
-            <div style={{ marginBottom: 16, background: 'linear-gradient(135deg, rgba(232,85,37,0.12), rgba(232,85,37,0.06))', borderRadius: 12, padding: 14, border: '2px solid rgba(232,85,37,0.4)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="#1a1a2e" strokeWidth="7"/><circle cx="50" cy="50" r="28" fill="#E85525"/><circle cx="50" cy="50" r="11" fill="#fff"/></svg>
-                <div style={{ fontSize: 12, fontWeight: 700, color: '#E85525' }}>Management Accounts — ashcore Format</div>
-                <span style={{ background: 'rgba(232,85,37,0.2)', color: '#E85525', padding: '1px 8px', borderRadius: 10, fontSize: 9, fontWeight: 700 }}>NEW</span>
-              </div>
-              <div style={{ fontSize: 9, color: '#9ca3af', marginBottom: 10 }}>
-                Internal MA document (unaudited) — Cover · Executive Summary · P&L · Balance Sheet · Cash Flow · Expense Schedule · AR/AP Ageing · PPE & Borrowings Schedules
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const html = generateManagementAccountsHtml('EN');
-                      if (!html) { alert('Error generating Management Accounts.'); return; }
-                      setPreviewContent(html);
-                      setPreviewType('pdf');
-                      setShowExportModal(false);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Accounts ready (EN) — use Ctrl+P to save as PDF' }]);
-                    } catch (err) { console.error(err); alert('Error: ' + err.message); }
-                  }}
-                  style={{ padding: 12, background: 'rgba(232,85,37,0.18)', border: '2px solid rgba(232,85,37,0.5)', borderRadius: 10, cursor: 'pointer' }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 3 }}>🇬🇧</div>
-                  <div style={{ fontWeight: 700, color: '#E85525', fontSize: 11 }}>English (Print/PDF)</div>
-                  <div style={{ fontSize: 9, color: '#9ca3af', marginTop: 2 }}>7-page MA report</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const html = generateManagementAccountsHtml('BM');
-                      if (!html) { alert('Error generating Management Accounts.'); return; }
-                      setPreviewContent(html);
-                      setPreviewType('pdf');
-                      setShowExportModal(false);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Accounts ready (BM) — use Ctrl+P to save as PDF' }]);
-                    } catch (err) { console.error(err); alert('Error: ' + err.message); }
-                  }}
-                  style={{ padding: 12, background: 'rgba(232,85,37,0.18)', border: '2px solid rgba(232,85,37,0.5)', borderRadius: 10, cursor: 'pointer' }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 3 }}>🇲🇾</div>
-                  <div style={{ fontWeight: 700, color: '#E85525', fontSize: 11 }}>Bahasa Malaysia (Print/PDF)</div>
-                  <div style={{ fontSize: 9, color: '#9ca3af', marginTop: 2 }}>Laporan MA 7 halaman</div>
-                </button>
-              </div>
-            </div>
-
-            <div style={{ borderTop: '1px solid rgba(75,85,99,0.3)', paddingTop: 12, marginBottom: 10 }}>
-              <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 10, textAlign: 'center' }}>— Draft Financial Statement Exports ({config?.standard || 'MPERS'} selected) —</div>
-            </div>
-
-            <p style={{ fontSize: 11, color: '#9ca3af', marginBottom: 14, display: 'none' }}>
-              Draft working papers only. Selected framework: {config?.standard || 'MPERS'}. Choose format and language:
-            </p>
-            
-            {/* PDF Export */}
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: '#f87171', marginBottom: 8 }}>📕 PDF Document (.pdf) - Recommended</div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <button 
-                  type="button"
-                  onClick={() => generatePDF('EN')}
-                  style={{ 
-                    padding: 12, 
-                    background: 'rgba(239,68,68,0.15)', 
-                    border: '2px solid rgba(239,68,68,0.4)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 2 }}>🇬🇧</div>
-                  <div style={{ fontWeight: 700, color: '#fca5a5', fontSize: 11 }}>English (.pdf)</div>
-                </button>
-                
-                <button 
-                  type="button"
-                  onClick={() => generatePDF('BM')}
-                  style={{ 
-                    padding: 12, 
-                    background: 'rgba(239,68,68,0.15)', 
-                    border: '2px solid rgba(239,68,68,0.4)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 2 }}>🇲🇾</div>
-                  <div style={{ fontWeight: 700, color: '#fca5a5', fontSize: 11 }}>Bahasa Malaysia (.pdf)</div>
-                </button>
-              </div>
-            </div>
-            
-            {/* Word Document Export - Professional HTML-based */}
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: '#a5b4fc', marginBottom: 8 }}>📝 Word Document (.doc) - Professional Format</div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <button 
-                  type="button"
-                  onClick={() => { 
-                    console.log('Word EN clicked'); 
-                    if (!res) {
-                      console.error('No financial statements generated');
-                      setLogs(prev => [...prev, { t: 'err', m: '✗ Please generate financial statements first' }]);
-                      return;
-                    }
-                    try {
-                      console.log('Starting Word generation...');
-                      setLogs(prev => [...prev, { t: 'info', m: 'Generating Word document...' }]);
-                      const html = generateProfessionalWordDoc('EN');
-                      if (!html) {
-                        console.error('HTML is null');
-                        setLogs(prev => [...prev, { t: 'err', m: '✗ Failed to generate document' }]);
-                        return;
-                      }
-                      const blob = new Blob([html], { type: 'application/msword' });
-                      downloadBlob(blob, `${(companyName||'Company').replace(/[^a-zA-Z0-9]/g,'_')}_FS_${currentYear}_EN.doc`);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Word document downloaded (EN)' }]);
-                    } catch (err) {
-                      console.error('Word export error:', err);
-                      setLogs(prev => [...prev, { t: 'err', m: `✗ Word error: ${err.message}` }]);
-                    }
-                    setShowExportModal(false); 
-                  }}
-                  style={{ 
-                    padding: 12, 
-                    background: 'rgba(59,130,246,0.15)', 
-                    border: '2px solid rgba(59,130,246,0.4)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 2 }}>🇬🇧</div>
-                  <div style={{ fontWeight: 600, color: '#93c5fd', fontSize: 10 }}>English (.doc)</div>
-                </button>
-                
-                <button 
-                  type="button"
-                  onClick={() => { 
-                    console.log('Word BM clicked'); 
-                    if (!res) {
-                      console.error('No financial statements generated');
-                      setLogs(prev => [...prev, { t: 'err', m: '✗ Please generate financial statements first' }]);
-                      return;
-                    }
-                    try {
-                      console.log('Starting Word generation...');
-                      setLogs(prev => [...prev, { t: 'info', m: 'Generating Word document...' }]);
-                      const html = generateProfessionalWordDoc('BM');
-                      if (!html) {
-                        console.error('HTML is null');
-                        setLogs(prev => [...prev, { t: 'err', m: '✗ Failed to generate document' }]);
-                        return;
-                      }
-                      const blob = new Blob([html], { type: 'application/msword' });
-                      downloadBlob(blob, `${(companyName||'Company').replace(/[^a-zA-Z0-9]/g,'_')}_FS_${currentYear}_BM.doc`);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Word document downloaded (BM)' }]);
-                    } catch (err) {
-                      console.error('Word export error:', err);
-                      setLogs(prev => [...prev, { t: 'err', m: `✗ Word error: ${err.message}` }]);
-                    }
-                    setShowExportModal(false); 
-                  }}
-                  style={{ 
-                    padding: 12, 
-                    background: 'rgba(59,130,246,0.15)', 
-                    border: '2px solid rgba(59,130,246,0.4)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 2 }}>🇲🇾</div>
-                  <div style={{ fontWeight: 600, color: '#93c5fd', fontSize: 10 }}>Bahasa Malaysia (.doc)</div>
-                </button>
-              </div>
-              <div style={{ fontSize: 8, color: '#9ca3af', marginTop: 4, textAlign: 'center' }}>
-                ✓ Professional layout • ✓ Borders on amount columns only • ✓ Page breaks between sections
-              </div>
-            </div>
-            
-            {/* Excel Export - NEW */}
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: '#4ade80', marginBottom: 8 }}>📊 Excel Spreadsheet (.xlsx) - RECOMMENDED</div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <button 
-                  onClick={() => generateExcelFS('EN')}
-                  style={{ 
-                    padding: 12, 
-                    background: 'rgba(74,222,128,0.15)', 
-                    border: '2px solid rgba(74,222,128,0.5)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 2 }}>🇬🇧</div>
-                  <div style={{ fontWeight: 700, color: '#4ade80', fontSize: 11 }}>English (.xlsx)</div>
-                </button>
-                
-                <button 
-                  onClick={() => generateExcelFS('BM')}
-                  style={{ 
-                    padding: 12, 
-                    background: 'rgba(74,222,128,0.15)', 
-                    border: '2px solid rgba(74,222,128,0.5)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontSize: 18, marginBottom: 2 }}>🇲🇾</div>
-                  <div style={{ fontWeight: 700, color: '#4ade80', fontSize: 11 }}>Bahasa Malaysia (.xlsx)</div>
-                </button>
-              </div>
-              <div style={{ fontSize: 9, color: '#86efac', marginTop: 6, textAlign: 'center' }}>
-                ✓ Best for editing • ✓ Proper formatting • ✓ Works in Excel/Google Sheets
-              </div>
-            </div>
-            
-            {/* HTML Export */}
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: '#34d399', marginBottom: 8 }}>🌐 HTML (Browser View)</div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <button 
-                  onClick={() => exportFullFS('EN')}
-                  style={{ 
-                    padding: 10, 
-                    background: 'rgba(52,211,153,0.1)', 
-                    border: '1px solid rgba(52,211,153,0.3)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontWeight: 600, color: '#34d399', fontSize: 10 }}>🇬🇧 English (.html)</div>
-                </button>
-                
-                <button 
-                  onClick={() => exportFullFS('BM')}
-                  style={{ 
-                    padding: 10, 
-                    background: 'rgba(52,211,153,0.1)', 
-                    border: '1px solid rgba(52,211,153,0.3)', 
-                    borderRadius: 10, 
-                    cursor: 'pointer',
-                  }}
-                >
-                  <div style={{ fontWeight: 600, color: '#34d399', fontSize: 10 }}>🇲🇾 Bahasa Malaysia (.html)</div>
-                </button>
-              </div>
-            </div>
-            
-            {/* V8: Management Pack Export */}
-            <div style={{ marginBottom: 14, background: 'rgba(139,92,246,0.1)', borderRadius: 10, padding: 12, border: '1px solid rgba(139,92,246,0.3)' }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: '#c084fc', marginBottom: 8 }}>📊 Management Pack (V8 New!)</div>
-              <div style={{ fontSize: 9, color: '#a5b4fc', marginBottom: 8 }}>
-                Dashboard • KPIs • P&L • Ratios • AR/AP Ageing • Insights & Recommendations
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 8 }}>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    console.log('MgmtPack PDF EN clicked');
-                    if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const model = buildManagementPackModel({ lang: 'EN' });
-                      if (!model) { alert('Error building Management Pack.'); return; }
-                      const html = renderManagementPackHtml(model);
-                      setPreviewContent(html);
-                      setPreviewType('pdf');
-                      setShowExportModal(false);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Pack PDF ready (EN). Click "Print to PDF".' }]);
-                    } catch (err) { console.error(err); alert('Error: ' + err.message); }
-                  }}
-                  style={{ padding: 10, background: 'rgba(139,92,246,0.2)', border: '2px solid rgba(139,92,246,0.5)', borderRadius: 8, cursor: 'pointer' }}
-                >
-                  <div style={{ fontWeight: 700, color: '#c084fc', fontSize: 10 }}>🇬🇧 PDF English</div>
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    console.log('MgmtPack PDF BM clicked');
-                    if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const model = buildManagementPackModel({ lang: 'BM' });
-                      if (!model) { alert('Error building Management Pack.'); return; }
-                      const html = renderManagementPackHtml(model);
-                      setPreviewContent(html);
-                      setPreviewType('pdf');
-                      setShowExportModal(false);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Pack PDF ready (BM). Click "Print to PDF".' }]);
-                    } catch (err) { console.error(err); alert('Error: ' + err.message); }
-                  }}
-                  style={{ padding: 10, background: 'rgba(139,92,246,0.2)', border: '2px solid rgba(139,92,246,0.5)', borderRadius: 8, cursor: 'pointer' }}
-                >
-                  <div style={{ fontWeight: 700, color: '#c084fc', fontSize: 10 }}>🇲🇾 PDF Bahasa Malaysia</div>
-                </button>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 8 }}>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    if (!res) return;
-                    const model = buildManagementPackModel({ lang: 'EN' });
-                    if (model) generateManagementPackPPTX(model, 'EN');
-                  }}
-                  style={{ padding: 10, background: 'rgba(249,115,22,0.15)', border: '2px solid rgba(249,115,22,0.4)', borderRadius: 8, cursor: 'pointer' }}
-                >
-                  <div style={{ fontWeight: 700, color: '#fb923c', fontSize: 10 }}>🇬🇧 PowerPoint EN</div>
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    if (!res) return;
-                    const model = buildManagementPackModel({ lang: 'BM' });
-                    if (model) generateManagementPackPPTX(model, 'BM');
-                  }}
-                  style={{ padding: 10, background: 'rgba(249,115,22,0.15)', border: '2px solid rgba(249,115,22,0.4)', borderRadius: 8, cursor: 'pointer' }}
-                >
-                  <div style={{ fontWeight: 700, color: '#fb923c', fontSize: 10 }}>🇲🇾 PowerPoint BM</div>
-                </button>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    console.log('MgmtPack HTML EN clicked');
-                    if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const model = buildManagementPackModel({ lang: 'EN' });
-                      if (!model) { alert('Error building Management Pack.'); return; }
-                      const html = renderManagementPackHtml(model);
-                      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-                      downloadBlob(blob, `${(companyName||'Company').replace(/[^a-zA-Z0-9]/g,'_')}_MgmtPack_${currentYear}_EN.html`);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Pack downloaded (EN)' }]);
-                    } catch (err) { console.error(err); alert('Error: ' + err.message); }
-                    setShowExportModal(false);
-                  }}
-                  style={{ padding: 6, background: 'rgba(139,92,246,0.08)', border: '1px solid rgba(139,92,246,0.2)', borderRadius: 6, cursor: 'pointer' }}
-                >
-                  <div style={{ fontWeight: 500, color: '#a78bfa', fontSize: 8 }}>HTML English</div>
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => {
-                    console.log('MgmtPack HTML BM clicked');
-                    if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const model = buildManagementPackModel({ lang: 'BM' });
-                      if (!model) { alert('Error building Management Pack.'); return; }
-                      const html = renderManagementPackHtml(model);
-                      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-                      downloadBlob(blob, `${(companyName||'Company').replace(/[^a-zA-Z0-9]/g,'_')}_MgmtPack_${currentYear}_BM.html`);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Pack downloaded (BM)' }]);
-                    } catch (err) { console.error(err); alert('Error: ' + err.message); }
-                    setShowExportModal(false);
-                  }}
-                  style={{ padding: 6, background: 'rgba(139,92,246,0.08)', border: '1px solid rgba(139,92,246,0.2)', borderRadius: 6, cursor: 'pointer' }}
-                >
-                  <div style={{ fontWeight: 500, color: '#a78bfa', fontSize: 8 }}>HTML Bahasa Malaysia</div>
-                </button>
-              </div>
-            </div>
-            
-            <div style={{ padding: 8, background: 'rgba(99,102,241,0.1)', borderRadius: 8 }}>
-              <div style={{ fontSize: 9, color: '#a5b4fc' }}>
-                <strong>📋 Full FS Includes:</strong> Cover Page • Balance Sheet • Income Statement • Notes
-              </div>
-              <div style={{ fontSize: 8, color: '#6b7280', marginTop: 4 }}>
-                Management Account Automation {APP_VERSION} • Lines only on amount columns
-              </div>
-            </div>
-          </div>
-        </div>
+        <ExportCentre framework={statutoryDraftFramework(accountingStandard, companyType)}
+          onClose={() => setShowExportModal(false)} onManage={exportManagementReport}
+          onStatutory={exportStatutoryReport} onKpi={exportKpiReport} onTax={exportTaxComputation}
+          onDisclosures={noteScope ? () => {
+            setShowExportModal(false);
+            setTab('setup');
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+              const notes = document.getElementById('statutory-disclosure-notes');
+              if (notes) { notes.open = true; notes.scrollIntoView({block:'start'}); notes.querySelector('summary')?.focus({preventScroll:true}); }
+            }));
+          } : null} />
       )}
-      
+
       {/* Preview Modal - shown when download doesn't work */}
       {previewContent && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.95)', display: 'flex', flexDirection: 'column', zIndex: 100 }}>
           <div style={{ padding: 16, background: '#1f2937', borderBottom: '1px solid rgba(75,85,99,0.3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
             <div>
               <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
-                {previewType === 'pdf' ? '📕 Financial Statements' : previewType === 'html' ? '📄 HTML Preview' : '💾 Session Data'}
+                {previewType === 'pdf' ? 'Report preview' : previewType === 'html' ? '📄 HTML Preview' : '💾 Session Data'}
               </h3>
               <p style={{ margin: '4px 0 0 0', fontSize: 11, color: '#9ca3af' }}>
                 {previewType === 'pdf' 
@@ -6046,12 +5744,17 @@ export default function App() {
                 <>
                   <button 
                     onClick={() => {
-                      // In Claude artifact sandbox, direct print is blocked
-                      // Just show instructions
-                      alert('To save as PDF:\n\n1. Press Ctrl+P (Windows) or Cmd+P (Mac) NOW\n2. In the print dialog, select "Save as PDF" as printer\n3. Click Save\n\nAlternatively, use "Download HTML" button, open the file in your browser, then print.');
+                      const frame = document.getElementById('fs-preview-iframe');
+                      try {
+                        if (!frame?.contentWindow) throw new Error('Preview unavailable');
+                        frame.contentWindow.focus();
+                        frame.contentWindow.print();
+                      } catch {
+                        alert('Download the HTML preview, open it in your browser and use Print → Save as PDF.');
+                      }
                     }}
                     style={{ padding: '8px 16px', background: 'linear-gradient(135deg, #ef4444, #dc2626)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
-                  >🖨️ Print to PDF (Ctrl+P)</button>
+                  >🖨️ Print / Save as PDF</button>
                   <button 
                     onClick={() => {
                       // Download as HTML file using helper
@@ -6453,12 +6156,12 @@ export default function App() {
                   </div>
                 )}
                 {/* Accounting Standard Selection */}
-                {companyType && (
+                {(companyType === 'SDN_BHD' || companyType === 'BERHAD') && (
                   <div style={{ marginTop: 24 }}>
                     <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 12, color: '#a5b4fc' }}>Select Accounting Standard:</div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-                      {Object.entries(ACCOUNTING_STANDARDS).map(([key, std]) => (
-                        <div 
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+                      {Object.entries(ACCOUNTING_STANDARDS).filter(([key]) => companyType === 'SDN_BHD' || key === 'MFRS').map(([key, std]) => (
+                        <button type="button" aria-pressed={accountingStandard === key}
                           key={key}
                           onClick={() => setAccountingStandard(key)}
                           style={{ 
@@ -6472,23 +6175,24 @@ export default function App() {
                           }}
                         >
                           <div style={{ fontWeight: 700, fontSize: 12, color: accountingStandard === key ? '#34d399' : '#e5e7eb' }}>{std.name}</div>
-                          <div style={{ fontSize: 9, color: '#6b7280', marginTop: 4 }}>{std.desc}</div>
-                        </div>
+                          <div style={{ fontSize: 10, color: '#cbd5e1', marginTop: 4 }}>{std.desc}</div>
+                        </button>
                       ))}
                     </div>
                     <div style={{ marginTop: 12, padding: 10, background: 'rgba(99,102,241,0.1)', borderRadius: 6 }}>
                       <div style={{ fontSize: 10, color: '#a5b4fc' }}>
-                        <strong>Selected:</strong> {ACCOUNTING_STANDARDS[accountingStandard]?.fullName || 'None'}
+                        <strong>Selected:</strong> {statutoryDraftFramework(accountingStandard, companyType).label}
                       </div>
                       <div style={{ fontSize: 9, color: '#6b7280', marginTop: 4 }}>
-                        {accountingStandard === 'MFRS' && 'Full IFRS-equivalent. Required for public listed companies.'}
-                        {accountingStandard === 'MPERS' && 'Simplified IFRS for SMEs. Suitable for most Sdn Bhd companies.'}
-                        {accountingStandard === 'MPERS-Micro' && 'Most simplified. For micro entities with revenue < RM3m.'}
+                        Select the applicable basis after checking eligibility. Choosing a framework does not convert the ledger or verify compliance.
                       </div>
                     </div>
                   </div>
                 )}
                 
+                <StatutoryDisclosureEditor scope={noteScope} workspace={statutoryDisclosures}
+                  verified={currentStatutoryDisclosures} update={updateStatutoryDisclosure} />
+
                 {/* V10: Dynamic Continue Button */}
                 {companyType && companyName && (
                   <button 
@@ -6769,20 +6473,19 @@ export default function App() {
 
         {/* Prior Year FS Tab */}
         {tab === 'priorfs' && (
-          <>
-          <div>
+          <div className="prior-financial-statements">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-              <button onClick={goBack} style={backBtnStyle}>← Setup</button>
+              <button onClick={goBack} style={{ ...backBtnStyle, color: 'var(--prior-fg)', borderColor: 'var(--prior-boundary)' }}>← Setup</button>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <span style={{ fontSize: 11, color: '#9ca3af' }}>Prior Year:</span>
-                <input type="number" value={priorFSYear} onChange={e => setPriorFSYear(parseInt(e.target.value))} style={{ ...inputStyle, width: 70, padding: '4px 8px', fontSize: 12 }} />
-                <button onClick={goNext} style={nextBtnStyle}>Next: Bank Setup →</button>
+                <label htmlFor="prior-fs-year" style={{ fontSize: 11, color: 'var(--prior-muted)' }}>Prior Year:</label>
+                <input id="prior-fs-year" type="number" value={priorFSYear} onChange={e => setPriorFSYear(parseInt(e.target.value))} style={{ width: 70, padding: '4px 8px', fontSize: 12 }} />
+                <button onClick={goNext} style={{ ...nextBtnStyle, background: '#4338ca' }}>Next: Bank Setup →</button>
               </div>
             </div>
             
-            <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid #4b5563', borderRadius: 10 }}>
+            <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
               <legend>Optional prior cash-flow comparative</legend>
-              <p style={{ fontSize: 12 }}>Use the totals in the sourced prior cash-flow statement. Enter outflows as negative amounts. An unconfirmed comparative is not exported.</p>
+              <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Use the totals in the sourced prior cash-flow statement. Enter outflows as negative amounts. An unconfirmed comparative is not exported.</p>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
                 {[
                   ['openingCash', 'Prior opening cash (RM)'],
@@ -6791,11 +6494,11 @@ export default function App() {
                   ['netFinancing', 'Prior financing cash flow (RM)'],
                   ['closingCash', 'Prior closing cash (RM)'],
                 ].map(([key, label]) => <label key={key} style={{ fontSize: 12 }}>{label}
-                  <input type="number" step="0.01" style={{ ...inputStyle, display: 'block', width: '100%' }}
+                  <input type="number" step="0.01" style={{ display: 'block', width: '100%' }}
                     value={priorCashFlow[key]} onChange={e => { const value = e.target.value; setPriorCashFlow(prev => ({ ...prev, [key]: value, confirmed: false })); }} />
                 </label>)}
                 <label style={{ fontSize: 12 }}>Prior cash-flow source reference
-                  <input type="text" maxLength={200} style={{ ...inputStyle, display: 'block', width: '100%' }}
+                  <input type="text" maxLength={200} style={{ display: 'block', width: '100%' }}
                     value={priorCashFlow.sourceRef} onChange={e => { const sourceRef = e.target.value; setPriorCashFlow(prev => ({ ...prev, sourceRef, confirmed: false })); }} />
                 </label>
               </div>
@@ -6808,23 +6511,23 @@ export default function App() {
                 const evidence = priorBSItems.filter(row => row.id === 'CASH_BANK');
                 const priorCash = priorFinancialEvidence(evidence) ? priorCalc.bank : null;
                 const check = verifyPriorCashFlow(priorCashFlow, priorFSYear, priorCash);
-                return <p role="status" style={{ fontSize: 12 }}>{check.status === 'verified' ? 'Prior cash-flow totals reconcile to prior balance sheet cash.' : check.reason}</p>;
+                return <p role="status" style={{ fontSize: 12, color: check.status === 'verified' ? '#86efac' : '#fda4af' }}>{check.status === 'verified' ? 'Prior cash-flow totals reconcile to prior balance sheet cash.' : check.reason}</p>;
               })()}
             </fieldset>
 
             {/* Mode Toggle & Upload */}
-            <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', marginBottom: 16, padding: 16 }}>
-              <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 12 }}>
+            <div style={{ background: 'var(--prior-surface)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', marginBottom: 16, padding: 16 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 12 }}>
                 <span style={{ fontSize: 12, fontWeight: 600 }}>Input Mode:</span>
                 <button 
                   onClick={() => setPriorFSMode('manual')}
-                  style={{ padding: '6px 16px', background: priorFSMode === 'manual' ? 'rgba(99,102,241,0.3)' : 'transparent', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 6, color: priorFSMode === 'manual' ? '#a5b4fc' : '#6b7280', fontSize: 11, cursor: 'pointer' }}
+                  className="prior-fs-mode" aria-pressed={priorFSMode === 'manual'}
                 >
                   Manual Entry
                 </button>
                 <button 
                   onClick={() => setPriorFSMode('upload')}
-                  style={{ padding: '6px 16px', background: priorFSMode === 'upload' ? 'rgba(99,102,241,0.3)' : 'transparent', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 6, color: priorFSMode === 'upload' ? '#a5b4fc' : '#6b7280', fontSize: 11, cursor: 'pointer' }}
+                  className="prior-fs-mode" aria-pressed={priorFSMode === 'upload'}
                 >
                   Upload Prior FS
                 </button>
@@ -6833,9 +6536,9 @@ export default function App() {
               {priorFSMode === 'upload' && (
                 <div>
                   {/* File Upload Row */}
-                  <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 12 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 12 }}>
                     <input 
-                      type="file" 
+                      type="file" aria-label="Upload prior financial statements"
                       accept=".csv,.txt,.xlsx,.xls,.pdf"
                       onChange={handlePriorFSUpload}
                       style={{ fontSize: 11 }}
@@ -6843,7 +6546,7 @@ export default function App() {
                     {priorFSRawData.length > 0 && (
                       <>
                         <span style={{ fontSize: 11, color: '#34d399' }}>✓ {priorFSRawData.length} items found</span>
-                        <button onClick={autoMapPriorFS} style={{ padding: '6px 12px', background: 'linear-gradient(135deg, #8b5cf6, #7c3aed)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, cursor: 'pointer' }}>
+                        <button onClick={autoMapPriorFS} style={{ padding: '6px 12px', background: '#5b21b6', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, cursor: 'pointer' }}>
                           Auto-Map
                         </button>
                       </>
@@ -6855,18 +6558,15 @@ export default function App() {
                     <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 8, color: '#fbbf24' }}>
                       📄 For PDF files - paste extracted text here:
                     </div>
-                    <textarea 
+                    <textarea aria-label="Paste prior financial statement text"
                       value={priorFSPastedText} 
                       onChange={e => setPriorFSPastedText(e.target.value)} 
                       placeholder="Open the PDF in any viewer, select all text (Ctrl+A), copy (Ctrl+C), and paste here. The system will extract financial statement line items automatically."
                       style={{ 
                         width: '100%', 
                         height: 100, 
-                        background: 'rgba(17,24,39,0.6)', 
-                        border: '1px solid rgba(75,85,99,0.3)', 
                         borderRadius: 6, 
                         padding: 10, 
-                        color: '#e5e7eb', 
                         fontSize: 11, 
                         resize: 'vertical',
                         fontFamily: 'monospace'
@@ -6878,10 +6578,10 @@ export default function App() {
                         disabled={!priorFSPastedText.trim()}
                         style={{ 
                           padding: '6px 14px', 
-                          background: priorFSPastedText.trim() ? 'linear-gradient(135deg, #f59e0b, #d97706)' : 'rgba(75,85,99,0.3)', 
+                          background: priorFSPastedText.trim() ? '#eab308' : '#293548',
                           border: 'none', 
                           borderRadius: 6, 
-                          color: '#fff', 
+                          color: priorFSPastedText.trim() ? '#251707' : 'var(--prior-muted)',
                           fontSize: 11, 
                           fontWeight: 600, 
                           cursor: priorFSPastedText.trim() ? 'pointer' : 'not-allowed' 
@@ -6897,7 +6597,7 @@ export default function App() {
                             background: 'rgba(239,68,68,0.2)', 
                             border: '1px solid rgba(239,68,68,0.3)', 
                             borderRadius: 6, 
-                            color: '#f87171', 
+                            color: '#fda4af',
                             fontSize: 11, 
                             cursor: 'pointer' 
                           }}
@@ -6909,7 +6609,7 @@ export default function App() {
                   </div>
                   
                   {/* Tip for Excel with multiple sheets */}
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 8 }}>
+                  <div style={{ fontSize: 10, color: 'var(--prior-muted)', marginBottom: 8 }}>
                     💡 <strong>Tips:</strong> Excel files with multiple sheets will be read from all tabs. PDF files can be uploaded or paste text directly above.
                   </div>
                 </div>
@@ -6917,7 +6617,7 @@ export default function App() {
               
               {priorFSMode === 'upload' && priorFSRawData.length > 0 && (
                 <div style={{ marginTop: 12, maxHeight: 200, overflowY: 'auto', background: 'rgba(17,24,39,0.4)', borderRadius: 6, padding: 10 }}>
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 6 }}>
+                  <div style={{ fontSize: 10, color: 'var(--prior-muted)', marginBottom: 6 }}>
                     Parsed Items ({priorFSRawData.length} total)
                     {priorFSRawData[0]?.sheet && (
                       <span style={{ marginLeft: 8, color: '#a5b4fc' }}>
@@ -6940,13 +6640,13 @@ export default function App() {
                         title={item.sheet ? `Sheet: ${item.sheet}` : ''}
                       >
                         {item.label.substring(0, 25)}{item.label.length > 25 ? '...' : ''}: 
-                        <span style={{ color: item.value >= 0 ? '#34d399' : '#f87171', marginLeft: 4 }}>
+                        <span style={{ color: item.value >= 0 ? '#34d399' : '#fda4af', marginLeft: 4 }}>
                           {item.value < 0 ? `(${fmt(Math.abs(item.value))})` : fmt(item.value)}
                         </span>
                       </span>
                     ))}
                     {priorFSRawData.length > 30 && (
-                      <span style={{ fontSize: 9, color: '#6b7280', padding: '3px 8px' }}>
+                      <span style={{ fontSize: 9, color: 'var(--prior-muted)', padding: '3px 8px' }}>
                         +{priorFSRawData.length - 30} more items
                       </span>
                     )}
@@ -6955,33 +6655,33 @@ export default function App() {
               )}
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <div className="prior-fs-statements-grid">
               {/* Prior Year P&L */}
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+              <div style={{ background: 'var(--prior-surface)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
                 <div style={{ padding: '12px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontWeight: 700, fontSize: 14 }}>📈 Prior Year Income Statement</span>
                 </div>
                 <div style={{ padding: 16, maxHeight: 400, overflowY: 'auto' }}>
                   {/* Revenue Section */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                    <span style={sectionTitle}>Revenue</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Revenue</span>
                     <button onClick={() => addPriorISItem('revenue')} style={{ padding: '2px 8px', background: 'rgba(52,211,153,0.2)', border: 'none', borderRadius: 4, color: '#34d399', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorISItems.filter(i => i.section === 'revenue' || i.type === 'revenue').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
                       <input 
-                        value={item.label} 
+                        aria-label={item.label + " line item"} value={item.label}
                         onChange={e => updatePriorISItem(item.id, 'label', e.target.value)}
-                        style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} 
+                        style={{ flex: 1, fontSize: 11, padding: '4px 8px' }}
                       />
                       <input 
                         type="number" 
                         placeholder="0" 
-                        value={item.value} 
+                        aria-label={item.label + " amount (RM)"} value={item.value}
                         onChange={e => updatePriorISItem(item.id, 'value', e.target.value)}
-                        style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} 
+                        style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }}
                       />
-                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                       {item.mapped && <span style={{ fontSize: 8, color: '#34d399' }}>✓</span>}
                     </div>
                   ))}
@@ -6991,134 +6691,133 @@ export default function App() {
                   
                   {/* Cost of Sales */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Cost of Sales</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Cost of Sales</span>
                     <button onClick={() => addPriorISItem('cogs')} style={{ padding: '2px 8px', background: 'rgba(251,191,36,0.2)', border: 'none', borderRadius: 4, color: '#fbbf24', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorISItems.filter(i => i.section === 'cost_of_sales' || i.type === 'cogs').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px', background: 'rgba(52,211,153,0.1)', borderRadius: 6, fontWeight: 700, fontSize: 12, marginTop: 4 }}>
-                    <span>Gross Profit</span><span style={{ fontFamily: 'monospace', color: priorCalc.gp >= 0 ? '#34d399' : '#f87171' }}>{fmt(priorCalc.gp)}</span>
+                    <span>Gross Profit</span><span style={{ fontFamily: 'monospace', color: priorCalc.gp >= 0 ? '#34d399' : '#fda4af' }}>{fmt(priorCalc.gp)}</span>
                   </div>
                   
                   {/* Operating Expenses */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Operating Expenses</span>
-                    <button onClick={() => addPriorISItem('expense')} style={{ padding: '2px 8px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Operating Expenses</span>
+                    <button onClick={() => addPriorISItem('expense')} style={{ padding: '2px 8px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorISItems.filter(i => i.section === 'operating_expenses' || i.type === 'expense').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   
                   {/* Other Income */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Other Income</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Other Income</span>
                     <button onClick={() => addPriorISItem('other_income')} style={{ padding: '2px 8px', background: 'rgba(52,211,153,0.2)', border: 'none', borderRadius: 4, color: '#34d399', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorISItems.filter(i => i.section === 'other_income' || i.type === 'other_income').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   
                   {/* Other Expenses */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Other Expenses</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Other Expenses</span>
                     <button onClick={() => addPriorISItem('other_expense')} style={{ padding: '2px 8px', background: 'rgba(251,191,36,0.2)', border: 'none', borderRadius: 4, color: '#fbbf24', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorISItems.filter(i => i.section === 'other_expenses' || i.type === 'other_expense').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   
                   {/* Finance Costs */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Finance Costs</span>
-                    <button onClick={() => addPriorISItem('finance')} style={{ padding: '2px 8px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Finance Costs</span>
+                    <button onClick={() => addPriorISItem('finance')} style={{ padding: '2px 8px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorISItems.filter(i => i.section === 'finance_costs' || i.type === 'finance').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorISItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   
                   {/* Tax */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Taxation</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Taxation</span>
                   </div>
                   {priorISItems.filter(i => i.section === 'tax' || i.type === 'tax').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 100, fontSize: 11, padding: '4px 8px' }} />
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorISItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorISItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 100, fontSize: 11, padding: '4px 8px' }} />
                     </div>
                   ))}
                   
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px', background: 'linear-gradient(135deg, rgba(52,211,153,0.2), rgba(99,102,241,0.2))', borderRadius: 6, marginTop: 12 }}>
                     <span style={{ fontWeight: 700 }}>Net Profit / (Loss)</span>
-                    <span style={{ fontFamily: 'monospace', fontWeight: 700, color: priorCalc.np >= 0 ? '#34d399' : '#f87171' }}>{fmt(priorCalc.np)}</span>
+                    <span style={{ fontFamily: 'monospace', fontWeight: 700, color: priorCalc.np >= 0 ? '#34d399' : '#fda4af' }}>{fmt(priorCalc.np)}</span>
                   </div>
                 </div>
               </div>
 
               {/* Prior Year BS */}
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+              <div style={{ background: 'var(--prior-surface)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
                 <div style={{ padding: '12px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontWeight: 700, fontSize: 14 }}>📊 Prior Year Balance Sheet</span>
                   {/* Balance indicator */}
-                  <div style={{ padding: '4px 10px', borderRadius: 6, fontSize: 10, fontWeight: 600, background: priorCalc.balanced ? 'rgba(52,211,153,0.15)' : 'rgba(239,68,68,0.15)', color: priorCalc.balanced ? '#34d399' : '#f87171' }}>
+                  <div style={{ padding: '4px 10px', borderRadius: 6, fontSize: 10, fontWeight: 600, background: priorCalc.balanced ? 'rgba(52,211,153,0.15)' : 'rgba(239,68,68,0.15)', color: priorCalc.balanced ? '#34d399' : '#fda4af' }}>
                     {priorCalc.balanced ? '✓ Balanced' : `Diff: ${fmt(priorCalc.diff)}`}
                   </div>
                 </div>
                 <div style={{ padding: 16, maxHeight: 400, overflowY: 'auto' }}>
                   {/* Non-Current Assets */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                    <span style={sectionTitle}>Non-Current Assets</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Non-Current Assets</span>
                     <button onClick={() => addPriorBSItem('nca')} style={{ padding: '2px 8px', background: 'rgba(99,102,241,0.2)', border: 'none', borderRadius: 4, color: '#a5b4fc', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorBSItems.filter(i => i.type === 'nca').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
                       <input 
-                        value={item.label} 
+                        aria-label={item.label + " line item"} value={item.label}
                         onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} 
                         style={{ 
-                          ...inputStyle, 
                           flex: 1, 
                           fontSize: 11, 
                           padding: '4px 8px',
                           paddingLeft: item.isContra ? 20 : 8, // Indent contra accounts
                           fontStyle: item.isContra ? 'italic' : 'normal',
-                          color: item.isContra ? '#f87171' : undefined
+                          color: item.isContra ? '#fda4af' : undefined
                         }} 
                       />
                       <input 
                         type="number" 
                         placeholder="0" 
-                        value={item.value} 
+                        aria-label={item.label + " amount (RM)"} value={item.value}
                         onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} 
                         style={{ 
-                          ...numInputStyle, 
+                          textAlign: 'right', fontFamily: 'monospace',
                           width: 90, 
                           fontSize: 11, 
                           padding: '4px 8px',
-                          color: item.isContra ? '#f87171' : undefined
+                          color: item.isContra ? '#fda4af' : undefined
                         }} 
                       />
-                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   {/* V10: Show computed PPE NBV */}
@@ -7128,23 +6827,23 @@ export default function App() {
                       <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(priorCalc.ppe)}</span>
                     </div>
                   )}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: '#9ca3af' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: 'var(--prior-muted)' }}>
                     <span>Total NCA</span><span style={{ fontFamily: 'monospace' }}>{fmt(priorCalc.nca)}</span>
                   </div>
                   
                   {/* Current Assets */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Current Assets</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Current Assets</span>
                     <button onClick={() => addPriorBSItem('ca')} style={{ padding: '2px 8px', background: 'rgba(52,211,153,0.2)', border: 'none', borderRadius: 4, color: '#34d399', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorBSItems.filter(i => i.type === 'ca').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 90, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 90, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: '#9ca3af' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: 'var(--prior-muted)' }}>
                     <span>Total CA</span><span style={{ fontFamily: 'monospace' }}>{fmt(priorCalc.ca)}</span>
                   </div>
                   
@@ -7154,46 +6853,46 @@ export default function App() {
                   
                   {/* Non-Current Liabilities */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Non-Current Liabilities</span>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Non-Current Liabilities</span>
                     <button onClick={() => addPriorBSItem('ncl')} style={{ padding: '2px 8px', background: 'rgba(251,191,36,0.2)', border: 'none', borderRadius: 4, color: '#fbbf24', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorBSItems.filter(i => i.type === 'ncl').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 90, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 90, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
                   
                   {/* Current Liabilities */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Current Liabilities</span>
-                    <button onClick={() => addPriorBSItem('cl')} style={{ padding: '2px 8px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Current Liabilities</span>
+                    <button onClick={() => addPriorBSItem('cl')} style={{ padding: '2px 8px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorBSItems.filter(i => i.type === 'cl').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 90, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 90, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: '#9ca3af' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: 'var(--prior-muted)' }}>
                     <span>Total Liabilities</span><span style={{ fontFamily: 'monospace' }}>{fmt(priorCalc.totL)}</span>
                   </div>
                   
                   {/* Equity */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 6 }}>
-                    <span style={sectionTitle}>Equity</span>
-                    <button onClick={() => addPriorBSItem('equity')} style={{ padding: '2px 8px', background: 'rgba(139,92,246,0.2)', border: 'none', borderRadius: 4, color: '#a78bfa', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
+                    <span style={{ ...sectionTitle, color: 'var(--prior-muted)' }}>Equity</span>
+                    <button onClick={() => addPriorBSItem('equity')} style={{ padding: '2px 8px', background: 'rgba(139,92,246,0.2)', border: 'none', borderRadius: 4, color: '#c4b5fd', fontSize: 9, cursor: 'pointer' }}>+ Add</button>
                   </div>
                   {priorBSItems.filter(i => i.type === 'equity').map(item => (
                     <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                      <input value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ ...inputStyle, flex: 1, fontSize: 11, padding: '4px 8px' }} />
-                      <input type="number" placeholder="0" value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ ...numInputStyle, width: 90, fontSize: 11, padding: '4px 8px' }} />
-                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>×</button>}
+                      <input aria-label={item.label + " line item"} value={item.label} onChange={e => updatePriorBSItem(item.id, 'label', e.target.value)} style={{ flex: 1, fontSize: 11, padding: '4px 8px' }} />
+                      <input type="number" placeholder="0" aria-label={item.label + " amount (RM)"} value={item.value} onChange={e => updatePriorBSItem(item.id, 'value', e.target.value)} style={{ textAlign: 'right', fontFamily: 'monospace', width: 90, fontSize: 11, padding: '4px 8px' }} />
+                      {item.custom && <button onClick={() => removePriorBSItem(item.id)} style={{ padding: '2px 6px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#fda4af', fontSize: 10, cursor: 'pointer' }}>×</button>}
                     </div>
                   ))}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: '#9ca3af' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: 10, color: 'var(--prior-muted)' }}>
                     <span>Total Equity</span><span style={{ fontFamily: 'monospace' }}>{fmt(priorCalc.totE)}</span>
                   </div>
                   
@@ -7210,7 +6909,6 @@ export default function App() {
                 </div>
               </div>
             </div>
-          </div>
           
           {/* Fixed Apply Button at Bottom - Always Visible */}
           <div style={{ 
@@ -7224,14 +6922,14 @@ export default function App() {
                 style={{ 
                   width: '100%', 
                   padding: '14px 20px', 
-                  background: (priorCalc.totA > 0 || priorCalc.totLE > 0) ? 'linear-gradient(135deg, #10b981, #059669)' : 'rgba(75,85,99,0.3)', 
+                  background: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? '#067756' : '#293548',
                   border: 'none', 
                   borderRadius: 8, 
-                  color: '#fff', 
+                  color: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? 'var(--prior-fg)' : 'var(--prior-muted)',
                   fontSize: 14, 
                   fontWeight: 700, 
-                  cursor: (priorCalc.totA > 0 || priorCalc.totLE > 0) ? 'pointer' : 'not-allowed',
-                  boxShadow: (priorCalc.totA > 0 || priorCalc.totLE > 0) ? '0 4px 12px rgba(16,185,129,0.3)' : 'none'
+                  cursor: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? 'pointer' : 'not-allowed',
+                  boxShadow: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? '0 4px 12px rgba(16,185,129,0.3)' : 'none'
                 }}
               >
                 ✓ Apply Prior Year Balances to Opening Balances
@@ -7245,11 +6943,11 @@ export default function App() {
                 textAlign: 'center'
               }}>
                 <div style={{ color: '#34d399', fontWeight: 700, fontSize: 14 }}>✓ Prior Year Balances Applied Successfully</div>
-                <div style={{ color: '#9ca3af', fontSize: 12, marginTop: 4 }}>Opening balances have been updated. Click "Banks →" above to continue.</div>
+                <div style={{ color: 'var(--prior-muted)', fontSize: 12, marginTop: 4 }}>Opening balances have been updated. Click "Banks →" above to continue.</div>
               </div>
             )}
           </div>
-        </>
+          </div>
         )}
 
         {/* Review Tab */}
@@ -9899,7 +9597,7 @@ export default function App() {
                 <div style={{ padding: '12px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', background: 'linear-gradient(135deg, rgba(52,211,153,0.1), rgba(34,197,94,0.1))' }}>
                   <div style={{ fontWeight: 700, fontSize: 14 }}>{companyName || 'Company Name'}</div>
                   <div style={{ fontWeight: 600, fontSize: 12, color: '#34d399', marginTop: 2 }}>Statement of Cash Flows</div>
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4 }}>For the financial year ended {fyeDisplay} • Indirect Method (IAS 7 / IFRS 18)</div>
+                  <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 4 }}>For the financial year ended {fyeDisplay} • Indirect method</div>
                   <div style={{ fontSize: 9, color: '#6b7280', marginTop: 2, fontStyle: 'italic' }}>
                     ⓘ Derived from Balance Sheet movements. May require adjustment for disposals/non-cash items.
                   </div>
@@ -10973,63 +10671,16 @@ export default function App() {
         {/* DASHBOARD TAB */}
         {/* ============================================ */}
         {tab === 'dashboard' && res && (() => {
-          const { is, bs, cf } = res;
-          const priorIS = priorManagementAvailable(priorISItems);
-          const priorBS = priorManagementAvailable(priorBSItems);
-          const amount = value => value == null ? '—' : fmt(value);
-          const percentage = (v, base) => base > 0 ? (v / base * 100).toFixed(1) + '%' : '—';
-          const ratio = (v, base) => base > 0 ? (v / base).toFixed(2) + '×' : '—';
-          const rows = [
-            ['Revenue', 'Income Statement', is.rev, priorIS ? is.py_rev : null],
-            ['Gross profit', 'Income Statement', is.gp, priorIS ? is.py_gp : null],
-            ['Operating profit', 'Income Statement', is.op, priorIS ? is.py_op : null],
-            ['Profit before tax', 'Income Statement', is.pbt, priorIS ? is.py_pbt : null],
-            ['Profit after tax', 'Income Statement', is.np, priorIS ? is.py_np : null],
-            ['Cash and bank', 'Balance Sheet', bs.cash, priorBS ? bs.py_cash : null],
-            ['Trade receivables', 'Balance Sheet', bs.tr, priorBS ? bs.py_tr : null],
-            ['Inventory', 'Balance Sheet', bs.inv, priorBS ? bs.py_inv : null],
-            ['Trade payables', 'Balance Sheet', bs.tp, priorBS ? bs.py_tp : null],
-            ['Total assets', 'Balance Sheet', bs.totA, priorBS ? bs.py_totA : null],
-            ['Total liabilities', 'Balance Sheet', bs.totL, priorBS ? bs.py_totL : null],
-            ['Total equity', 'Balance Sheet', bs.totE, priorBS ? bs.py_totE : null],
-            ['Net cash movement', 'Cash Flow', cf?.netChangeInCash, null],
-            ['Cash flow less balance sheet cash', 'Cash Flow reconciliation', cf?.difference, null],
-          ];
-          const cell = { padding: '8px 10px', textAlign: 'left', borderBottom: '1px solid #475569', whiteSpace: 'nowrap' };
-          return <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
-              <button onClick={goBack} style={backBtnStyle}>← Snapshots</button>
-              <h2 style={{ margin: 0 }}>Financial Dashboard</h2>
-            </div>
-            <p>Generated full-period figures · {managementPeriodLabel(bankReportingPeriod)} · RM · Unaudited</p>
-            <p>Amounts tie to the sections named below. Regenerate the statements after editing source records. Prior-year figures come from Prior Year FS when provided; verify equal period lengths and consistent classifications. Percentage changes are not shown for zero or negative prior figures.</p>
-            {Math.abs(cf?.difference || 0) >= 0.01 && <p style={{ color: '#fca5a5' }}>Review: generated cash flow does not reconcile to balance sheet cash.</p>}
-            <div style={{ overflowX: 'auto', marginBottom: 16 }}><table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead><tr>{['Measure', 'Source', 'Current period', 'Prior year ' + priorFSYear, 'Change (RM)', 'Change (%)'].map(h => <th key={h} style={cell}>{h}</th>)}</tr></thead>
-              <tbody>{rows.map(([label, source, current, previous]) => {
-                const growth = current == null ? null : growthFromPositiveBase(current, previous);
-                return <tr key={label}><th scope="row" style={cell}>{label}</th><td style={cell}>{source}</td>
-                  <td style={cell}>{amount(current)}</td><td style={cell}>{amount(previous)}</td>
-                  <td style={cell}>{amount(current == null || previous == null ? null : current - previous)}</td>
-                  <td style={cell}>{growth == null ? '—' : growth.toFixed(1) + '%'}</td></tr>;
-              })}</tbody>
-            </table></div>
-            <details style={{ marginBottom: 16 }}><summary>Ratios and definitions (no external benchmarks)</summary>
-              <ul>
-                <li>Gross margin: {percentage(is.gp, is.rev)} (gross profit ÷ revenue)</li>
-                <li>Operating margin: {percentage(is.op, is.rev)} (operating profit ÷ revenue)</li>
-                <li>Net margin: {percentage(is.np, is.rev)} (profit after tax ÷ revenue)</li>
-                <li>Current ratio: {ratio(bs.totCA, bs.totCL)} (current assets ÷ current liabilities)</li>
-                <li>Quick ratio: {ratio(bs.totCA - bs.inv, bs.totCL)} (current assets less inventory ÷ current liabilities)</li>
-                <li>Cash ratio: {ratio(bs.cash, bs.totCL)} (cash and bank ÷ current liabilities)</li>
-                <li>Liabilities to equity: {ratio(bs.totL, bs.totE)} (total liabilities ÷ closing equity)</li>
-                <li>Return on closing equity: {percentage(is.np, bs.totE)} (profit after tax ÷ closing equity)</li>
-                <li>Working capital: RM {amount(bs.totCA - bs.totCL)} (current assets less current liabilities)</li>
-              </ul>
-            </details>
+          const standardPeriod = getReportingPeriod({ currentYear, financialYearEnd, isNewCompany: false });
+          const comparable = !!bankReportingPeriod && bankReportingPeriod.start === standardPeriod?.start
+            && bankReportingPeriod.end === standardPeriod?.end;
+          return <FinancialDashboard result={res} company={companyName} period={managementPeriodLabel(bankReportingPeriod)}
+            year={currentYear} priorYear={priorFSYear} comparable={comparable} reportsCurrent={reportsCurrent}
+            priorIncome={priorManagementAvailable(priorISItems)} priorBalance={priorManagementAvailable(priorBSItems)}
+            navigate={setTab}>
             <ManagementPlanning months={reportingPeriodMonths(bankReportingPeriod)} plan={managementPlan}
-              setPlan={setManagementPlan} annualRevenue={is.rev} annualPbt={is.pbt} />
-          </div>;
+              setPlan={setManagementPlan} annualRevenue={res.is.rev} annualPbt={res.is.pbt} />
+          </FinancialDashboard>;
         })()}
       </main>
 
