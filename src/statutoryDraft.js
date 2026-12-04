@@ -1,0 +1,322 @@
+import { strictCalendarDate } from './reportingPeriod.js';
+
+const num = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
+const neg = value => num(value) === null ? null : -value;
+const total = (...values) => values.every(v => num(v) !== null) ? values.reduce((a, b) => a + b, 0) : null;
+const round = value => Math.round(value * 100) / 100;
+const component = value => num(value) ?? 0; // optional mapped current-account components
+const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function asMoney(value) {
+  if (num(value) === null) return '—';
+  const amount = Math.abs(value).toLocaleString('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return value < 0 ? '(' + amount + ')' : amount;
+}
+function formatDate(iso, ms) {
+  if (!strictCalendarDate(iso)) return null;
+  return new Intl.DateTimeFormat(ms ? 'ms-MY' : 'en-GB', {
+    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
+  }).format(new Date(iso + 'T00:00:00Z'));
+}
+
+export function priorFinancialEvidence(items = []) {
+  return items.some(row => row?.value != null && ['string','number'].includes(typeof row.value) &&
+    String(row.value).trim() !== '' && Number.isFinite(Number(row.value)));
+}
+
+export const priorCashFields = ['openingCash', 'netOperating', 'netInvesting', 'netFinancing', 'closingCash'];
+export const newPriorCashDraft = () => Object.fromEntries([
+  ...priorCashFields.map(key => [key, '']), ['sourceRef', ''], ['priorYear', ''], ['confirmed', false],
+]);
+
+export function normalizePriorCashDraft(value) {
+  const defaults = newPriorCashDraft();
+  if (value == null) return defaults;
+  const numberInput = v => v === '' || (['number', 'string'].includes(typeof v) && String(v).trim() !== '' &&
+    Number.isFinite(Number(v)) && Math.abs(Number(v)) <= Number.MAX_SAFE_INTEGER / 100);
+  if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype ||
+    (value.confirmed != null && typeof value.confirmed !== 'boolean') ||
+    (value.sourceRef != null && (typeof value.sourceRef !== 'string' || value.sourceRef.length > 200)) ||
+    (value.priorYear != null && value.priorYear !== '' &&
+      (!numberInput(value.priorYear) || !Number.isInteger(Number(value.priorYear)) || Number(value.priorYear) < 1900 || Number(value.priorYear) > 9999)) ||
+    priorCashFields.some(key => value[key] != null && !numberInput(value[key]))) {
+    throw new Error('Invalid session field: priorCashFlow');
+  }
+  for (const key of Object.keys(defaults)) defaults[key] = value[key] ?? defaults[key];
+  return defaults;
+}
+
+export function verifyPriorCashFlow(value, priorYear, closingCash) {
+  if (!value?.confirmed) return { status: 'not-provided' };
+  const sourceRef = String(value.sourceRef ?? '').trim();
+  const inputs = Object.fromEntries(priorCashFields.map(key => [key, value[key] === '' || value[key] == null ? null : Number(value[key])]));
+  if (!sourceRef || Number(value.priorYear) !== Number(priorYear) || priorCashFields.some(key => num(inputs[key]) === null)) {
+    return { status: 'invalid', reason: 'Enter all five amounts, a source reference and confirm the matching prior financial year.' };
+  }
+  if (num(closingCash) === null) return { status: 'invalid', reason: 'Enter the prior balance sheet cash amount before confirming its cash flow.' };
+  if (Math.round(inputs.closingCash * 100) !== Math.round(closingCash * 100)) {
+    return { status: 'invalid', reason: 'Prior closing cash must match the supplied prior balance sheet.' };
+  }
+  const netChange = round(inputs.netOperating + inputs.netInvesting + inputs.netFinancing);
+  if (round(inputs.openingCash + netChange - inputs.closingCash) !== 0) {
+    return { status: 'invalid', reason: 'Prior opening cash plus the three signed flow totals must equal prior closing cash.' };
+  }
+  return { status: 'verified', sourceRef, ...inputs, netChange };
+}
+
+function sumEquity(tb, codes, field) {
+  return tb.filter(row => codes.includes(row.acc)).reduce((sum, row) => sum + component(row[field]), 0);
+}
+
+// Consumes the exact same generated financial result as the app. No calculation
+// of an unsupported prior cash flow or unsupported note from closing balances.
+export function buildStatutoryDraft({
+  result, period, priorYear, priorIncome = false, priorBalance = false,
+  priorCashVerified = false, priorCashFlow, companyName, companyRegNo,
+  companyType, standard, lang = 'EN',
+}) {
+  if (!result?.is || !result?.bs || !result?.cf || !Array.isArray(result.tb) ||
+    !strictCalendarDate(period?.start) || !strictCalendarDate(period?.end) || period.start > period.end) return null;
+  const bm = lang === 'BM';
+  const tr = (en, ms) => bm ? ms : en;
+  const start = formatDate(period.start, bm), end = formatDate(period.end, bm);
+  const year = period.end.slice(0, 4);
+  const prior = String(priorYear ?? '');
+  const who = companyName || tr('Company name not supplied', 'Nama syarikat tidak diberikan');
+  const sole = companyType === 'ENTERPRISE';
+  const { is, bs, cf, tb } = result;
+  const wc = cf.workingCapitalChanges || {}, adj = cf.adjustments || {};
+  const lc = (en, ms, cy, py, kind) => ({ label: tr(en, ms), values: [num(cy), num(py)], kind });
+  const heading = (en, ms) => lc(en, ms, null, null, 'heading');
+  const ky = (value) => priorIncome ? value : null;
+  const kb = (value) => priorBalance ? value : null;
+  const currentCol = tr('Current period (RM)', 'Tempoh semasa (RM)');
+  const priorCol = tr('Prior FY (RM)', 'TK terdahulu (RM)') + (prior ? ' · ' + prior : '');
+  const periodCols = [currentCol, priorCol];
+
+  const profit = [
+    lc('Revenue', 'Hasil', is.rev, ky(is.py_rev)),
+    lc('Cost of sales', 'Kos jualan', neg(is.cos), ky(neg(is.py_cos))),
+    lc('Gross profit', 'Untung kasar', is.gp, ky(is.py_gp), 'subtotal'),
+    lc('Other income', 'Pendapatan lain', is.oi, ky(is.py_oi)),
+    lc('Administrative expenses', 'Perbelanjaan pentadbiran', neg(is.adm), ky(neg(is.py_totalAdm ?? is.py_adm))),
+    lc('Other expenses', 'Perbelanjaan lain', neg(is.oe), ky(neg(is.py_oe))),
+    lc('Finance costs', 'Kos kewangan', neg(is.fin), ky(neg(is.py_fin))),
+    lc('Profit / (loss) before taxation', 'Untung / (rugi) sebelum cukai', is.pbt, ky(is.py_pbt), 'subtotal'),
+    ...(!sole ? [lc('Income tax expense / (credit)', 'Perbelanjaan / (kredit) cukai pendapatan', neg(is.tax), ky(neg(is.py_tax)))] : []),
+    lc('Profit / (loss) for the period', 'Untung / (rugi) bagi tempoh', is.np, ky(is.py_np), 'total'),
+  ];
+
+  const capitalLabel = tr(sole ? 'Owner capital' : 'Share capital', sole ? 'Modal pemilik' : 'Modal saham');
+  const retainedLabel = tr(sole ? 'Accumulated results' : 'Retained earnings', sole ? 'Keputusan terkumpul' : 'Pendapatan tertahan');
+  const currentRetained = total(bs.ret, is.np, -component(bs.drawings));
+  const position = [
+    heading('Non-current assets', 'Aset bukan semasa'),
+    lc('Property, plant and equipment', 'Hartanah, loji dan peralatan', bs.ppe, kb(bs.py_ppe)),
+    lc('Intangible assets', 'Aset tak ketara', bs.intangibles, kb(bs.py_intangibles)),
+    lc('Investments', 'Pelaburan', bs.investments, kb(bs.py_investments)),
+    lc('Total non-current assets', 'Jumlah aset bukan semasa', bs.totNCA, kb(bs.py_totNCA), 'subtotal'),
+    heading('Current assets', 'Aset semasa'),
+    lc('Inventories', 'Inventori', bs.inv, kb(bs.py_inv)),
+    lc('Trade receivables', 'Penghutang perdagangan', bs.tr, kb(bs.py_tr)),
+    lc('Other receivables and prepayments', 'Penghutang lain dan prabayaran', bs.or, kb(bs.py_or)),
+    lc('Current tax recoverable', 'Cukai semasa boleh diperoleh semula', component(bs.taxPrepaid), kb(bs.py_taxPrepaid)),
+    lc('Cash and bank balances', 'Tunai dan baki bank', bs.cash, kb(bs.py_cash)),
+    lc('Total current assets', 'Jumlah aset semasa', bs.totCA, kb(bs.py_totCA), 'subtotal'),
+    lc('Total assets', 'Jumlah aset', bs.totA, kb(bs.py_totA), 'total'),
+    heading('Equity', 'Ekuiti'),
+    { label: capitalLabel, values: [num(bs.cap), kb(num(bs.py_cap))] },
+    { label: retainedLabel, values: [currentRetained, kb(num(bs.py_ret))] },
+    ...(num(bs.py_reserves) && priorBalance ? [lc('Other reserves', 'Rizab lain', null, bs.py_reserves)] : []),
+    lc('Total equity', 'Jumlah ekuiti', bs.totE, kb(bs.py_totE), 'subtotal'),
+    heading('Non-current liabilities', 'Liabiliti bukan semasa'),
+    lc('Long-term borrowings', 'Pinjaman jangka panjang', bs.ltBorr, kb(bs.py_ltLoan)),
+    lc('Deferred tax liability', 'Liabiliti cukai tertunda', bs.defTax, kb(bs.py_defTax)),
+    lc('Total non-current liabilities', 'Jumlah liabiliti bukan semasa', bs.totNCL, kb(bs.py_totNCL), 'subtotal'),
+    heading('Current liabilities', 'Liabiliti semasa'),
+    lc('Short-term borrowings', 'Pinjaman jangka pendek', bs.borr, kb(bs.py_loan)),
+    lc('Trade payables', 'Pemiutang perdagangan', bs.tp, kb(bs.py_tp)),
+    lc('Other payables and accruals', 'Pemiutang lain dan akruan', bs.op, kb(bs.py_op)),
+    lc('Current income tax payable', 'Cukai pendapatan semasa kena dibayar', bs.taxPay, kb(bs.py_taxPay)),
+    lc('Indirect tax balance', 'Baki cukai tidak langsung', bs.gstSst, kb(bs.py_gstSst)),
+    lc('Total current liabilities', 'Jumlah liabiliti semasa', bs.totCL, kb(bs.py_totCL), 'subtotal'),
+    lc('Total liabilities', 'Jumlah liabiliti', bs.totL, kb(bs.py_totL), 'subtotal'),
+    lc('Total equity and liabilities', 'Jumlah ekuiti dan liabiliti', total(bs.totE, bs.totL), kb(total(bs.py_totE, bs.py_totL)), 'total'),
+  ];
+  const priorCash = verifyPriorCashFlow(priorCashFlow, priorYear, priorCashVerified ? num(bs.py_cash) : null);
+  if (priorCash.status === 'invalid') return null;
+  const pc = key => priorCash.status === 'verified' ? priorCash[key] : null;
+  const cash = [
+    heading('Operating activities', 'Aktiviti operasi'),
+    lc('Profit / (loss) before taxation', 'Untung / (rugi) sebelum cukai', cf.pbt, null),
+    lc('Depreciation adjustment', 'Pelarasan susut nilai', adj.depreciation, null),
+    lc('Finance cost adjustment', 'Pelarasan kos kewangan', adj.interestExpense, null),
+    lc('Interest income adjustment', 'Pelarasan pendapatan faedah', adj.interestIncome, null),
+    lc('Inventory movement', 'Perubahan inventori', wc.inventory, null),
+    lc('Trade receivables movement', 'Perubahan penghutang perdagangan', wc.tradeReceivables, null),
+    lc('Other receivables movement', 'Perubahan penghutang lain', wc.otherReceivables, null),
+    lc('Trade payables movement', 'Perubahan pemiutang perdagangan', wc.tradePayables, null),
+    lc('Other payables movement', 'Perubahan pemiutang lain', wc.otherPayables, null),
+    lc('Cash generated from operations', 'Tunai dijana daripada operasi', cf.cashFromOperations, null, 'subtotal'),
+    lc('Income tax paid / (refunded), net cash movement', 'Pergerakan tunai bersih cukai pendapatan', neg(cf.taxPaid), null),
+    lc('Interest and finance charges paid, net cash movement', 'Pergerakan tunai bersih faedah dan caj kewangan', neg(cf.interestPaid), null),
+    lc('Net cash from operating activities', 'Tunai bersih daripada aktiviti operasi', cf.netOperating, pc('netOperating'), 'subtotal'),
+    heading('Investing activities', 'Aktiviti pelaburan'),
+    lc('PPE purchased for cash', 'Pembelian tunai hartanah, loji dan peralatan', cf.ppePurchases, null),
+    lc('Cash proceeds from disposal of PPE', 'Hasil tunai pelupusan hartanah, loji dan peralatan', cf.ppeDisposals, null),
+    lc('Investments purchased for cash', 'Pembelian pelaburan secara tunai', cf.investmentPurchases, null),
+    lc('Cash proceeds from disposal of investments', 'Hasil tunai pelupusan pelaburan', cf.investmentDisposals, null),
+    lc('Interest received', 'Faedah diterima', cf.interestReceived, null),
+    lc('Net cash from investing activities', 'Tunai bersih daripada aktiviti pelaburan', cf.netInvesting, pc('netInvesting'), 'subtotal'),
+    heading('Financing activities', 'Aktiviti pembiayaan'),
+    lc('Cash proceeds from borrowings', 'Hasil tunai daripada pinjaman', cf.loanProceeds, null),
+    lc('Cash repayment of borrowings', 'Bayaran balik pinjaman secara tunai', cf.loanRepayments, null),
+    lc('Net cash capital contributions / repayments', 'Sumbangan / bayaran balik modal tunai bersih', cf.capitalInjection, null),
+    ...(component(cf.dividendsPaid) !== 0 ? [lc('Dividends paid', 'Dividen dibayar', cf.dividendsPaid, null)] : []),
+    lc('Net drawings and other posted withdrawals', 'Ambilan bersih dan pengeluaran lain yang diposkan', cf.drawingsWithdrawals, null),
+    lc('Net cash from financing activities', 'Tunai bersih daripada aktiviti pembiayaan', cf.netFinancing, pc('netFinancing'), 'subtotal'),
+    lc('Net change in cash and cash equivalents', 'Perubahan bersih tunai dan setara tunai', cf.netChangeInCash, pc('netChange')),
+    lc('Cash and cash equivalents at beginning of period', 'Tunai dan setara tunai pada awal tempoh', cf.openingCash, pc('openingCash')),
+    lc('Cash and cash equivalents at end of period', 'Tunai dan setara tunai pada akhir tempoh', cf.closingCash, pc('closingCash') ?? kb(priorCashVerified ? bs.py_cash : null), 'total'),
+  ];
+
+  // Posted balances and movements, not an inferred prior-year opening balance.
+  const capital = ['capital','share_capital'];
+  const retained = ['retained_profits','retained_earnings'];
+  const drawings = ['drawings'];
+  const openingCap = -sumEquity(tb, capital, 'op');
+  const openingRet = -sumEquity(tb, retained, 'op') - sumEquity(tb, drawings, 'op');
+  const movement = codes => sumEquity(tb, codes, 'cr') - sumEquity(tb, codes, 'dr');
+  const eq = (label, c, r, t = total(c, r), kind) => ({ label, values: [num(c), num(r), num(t)], kind });
+  const equity = [
+    ...((priorBalance || priorIncome) ? [
+      eq(tr('Prior FY close (reported; not a roll-forward)', 'Penutupan TK terdahulu (dilaporkan; bukan rekonsiliasi perubahan)'), kb(bs.py_cap), kb(bs.py_ret), kb(bs.py_totE)),
+    ] : []),
+    eq(tr('Opening as posted · ', 'Baki awal yang diposkan · ') + start, openingCap, openingRet, undefined, 'subtotal'),
+    eq(tr('Net capital account movements', 'Pergerakan bersih akaun modal'), movement(capital), 0),
+    eq(tr('Profit / (loss) for the period', 'Untung / (rugi) bagi tempoh'), 0, is.np),
+    eq(tr('Net drawings and posted withdrawals', 'Ambilan bersih dan pengeluaran yang diposkan'), 0, movement(drawings)),
+    eq(tr('Other posted retained earnings movements', 'Pergerakan pendapatan tertahan lain yang diposkan'), 0, movement(retained)),
+    eq(tr('Closing as posted · ', 'Baki akhir yang diposkan · ') + end, bs.cap, currentRetained, bs.totE, 'total'),
+  ];
+  const currentEqCalculated = total(openingCap, openingRet, movement(capital), is.np, movement(drawings), movement(retained));
+  const eqDifference = currentEqCalculated === null || num(bs.totE) === null ? null : round(currentEqCalculated - bs.totE);
+  const compareEq = priorBalance && num(bs.py_totE) !== null ? round(openingCap + openingRet - bs.py_totE) : null;
+  const equityNotes = [
+    tr('Comparative opening equity and prior-year movements have not been provided; the prior closing balance is shown only where available.', 'Baki awal dan pergerakan ekuiti tahun terdahulu tidak diberikan; baki akhir terdahulu dipaparkan jika ada.'),
+    ...((eqDifference !== null && eqDifference !== 0) ? [
+      tr('Current equity roll-forward difference: RM ', 'Perbezaan rekonsiliasi ekuiti semasa: RM ') + asMoney(eqDifference),
+    ] : []),
+    ...((compareEq !== null && compareEq !== 0) ? [
+      tr('Posted opening equity differs from prior reported closing by RM ', 'Baki awal ekuiti diposkan berbeza daripada baki akhir terdahulu sebanyak RM ') + asMoney(compareEq),
+    ] : []),
+  ];
+  const tax = result.taxComputation;
+  const notes = [
+    { title: tr('1. Basis and approval status', '1. Asas dan status kelulusan'), paragraphs: [
+      tr('Working draft only. Not approved for issue or statutory lodgement. Framework, recognition, measurement, completeness and disclosures have not been verified.', 'Draf kerja sahaja. Belum diluluskan untuk diterbitkan atau diserah simpan. Rangka kerja, pengiktirafan, pengukuran, kelengkapan dan pendedahan belum disahkan.'),
+      tr('Framework selected in setup: ', 'Rangka kerja dipilih dalam tetapan: ') + (standard || tr('not specified', 'tidak dinyatakan')) + '.',
+      tr('Verify legal entity information, principal activities, accounting policies, going concern, and reporting eligibility before issue.', 'Sahkan maklumat entiti, aktiviti utama, dasar perakaunan, usaha berterusan dan kelayakan pelaporan sebelum terbitan.'),
+      ...(sole ? [tr('Personal taxes are not part of these business draft statements.', 'Cukai peribadi bukan sebahagian daripada penyata draf perniagaan ini.')]
+        : [tr('Board approval, statutory declaration, directors’ report and auditor or audit-exemption documentation, as applicable, are not supplied by this draft.', 'Kelulusan lembaga, akuan berkanun, laporan pengarah dan dokumen juruaudit atau pengecualian audit, jika berkenaan, tidak disediakan dalam draf ini.')]),
+    ] },
+    { title: tr('2. Recorded asset and cash balances', '2. Baki aset dan tunai direkodkan'),
+      rows: [
+        lc('PPE gross cost', 'Kos kasar hartanah, loji dan peralatan', bs.ppe_cost, kb(bs.py_ppeCost)),
+        lc('Accumulated depreciation', 'Susut nilai terkumpul', neg(bs.ppe_accDep), kb(neg(bs.py_ppeAccDep))),
+        lc('PPE carrying amount', 'Amaun bawaan hartanah, loji dan peralatan', bs.ppe, kb(bs.py_ppe), 'subtotal'),
+        lc('Cash on hand', 'Tunai di tangan', component(bs.cashInHand), null),
+        lc('Bank balance (excluding recorded cash on hand)', 'Baki bank (tidak termasuk tunai di tangan)', num(bs.cash) === null ? null : bs.cash - component(bs.cashInHand), null),
+      ],
+      paragraphs: [tr('Verify measurement policies, restrictions on cash, impairment and any material asset roll-forwards against supporting records.', 'Sahkan dasar pengukuran, sekatan tunai, rosot nilai dan pergerakan aset yang material dengan rekod sokongan.')] },
+    { title: tr('3. Borrowings and other obligations', '3. Pinjaman dan obligasi lain'),
+      rows: [
+        lc('Short-term borrowings recorded', 'Pinjaman jangka pendek direkodkan', bs.borr, kb(bs.py_loan)),
+        lc('Long-term borrowings recorded', 'Pinjaman jangka panjang direkodkan', bs.ltBorr, kb(bs.py_ltLoan)),
+      ],
+      paragraphs: [tr('Confirm lender terms, security, maturities, covenants and defaults from agreements. No conclusion is made about whether borrowings are secured or unsecured.', 'Sahkan syarat pemberi pinjaman, cagaran, tempoh matang, kovenan dan kemungkiran daripada perjanjian. Tiada kesimpulan dibuat sama ada pinjaman bercagar atau tidak bercagar.')] },
+    ...(!sole && tax ? [{
+      title: tr('4. Booked tax and draft tax calculation', '4. Cukai direkodkan dan pengiraan cukai draf'),
+      rows: [
+        lc('Accounting profit / (loss) before tax', 'Untung / (rugi) perakaunan sebelum cukai', is.pbt, ky(is.py_pbt)),
+        lc('Add-backs recorded by tax estimator', 'Tambah balik direkodkan oleh penganggar cukai', tax.totalAddBack, null),
+        lc('Adjusted profit in estimator', 'Untung terlaras dalam penganggar', tax.adjustedProfit, null),
+        lc('Capital allowance absorbed in estimator', 'Elaun modal diserap dalam penganggar', neg(tax.capitalAllowance), null),
+        lc('Other deductions in estimator', 'Potongan lain dalam penganggar', neg(tax.otherDeductions), null),
+        lc('Estimated chargeable income', 'Anggaran pendapatan bercukai', tax.taxableIncome, null),
+        lc('Estimated net tax in tax calculation', 'Anggaran cukai bersih dalam pengiraan', tax.estimateAvailable === false ? null : tax.netTax, null),
+        lc('Tax expense / (credit) booked in P&L', 'Perbelanjaan / (kredit) cukai direkodkan dalam untung rugi', is.tax, ky(is.py_tax)),
+        lc('Closing current tax payable', 'Cukai semasa kena dibayar pada penutupan', bs.taxPay, kb(bs.py_taxPay)),
+      ],
+      paragraphs: [
+        tr('This is the draft tax computation, not a complete tax-rate reconciliation. Verify reconciling items, rate eligibility, tax paid, deferred tax and booked amounts separately.', 'Ini ialah pengiraan cukai draf, bukan rekonsiliasi kadar cukai yang lengkap. Sahkan item rekonsiliasi, kelayakan kadar, cukai dibayar, cukai tertunda dan amaun yang direkodkan secara berasingan.'),
+      ],
+    }] : []),
+    { title: tr('Disclosure checks outstanding', 'Semakan pendedahan belum selesai'), paragraphs: [
+      tr('Obtain confirmation of related parties, commitments and contingencies, events after the reporting period, material judgements and applicable comparative notes. Nothing in this draft implies that any of those matters are absent.', 'Dapatkan pengesahan pihak berkaitan, komitmen dan luar jangka, peristiwa selepas tempoh pelaporan, pertimbangan material dan nota perbandingan yang berkenaan. Draf ini tidak menyatakan perkara tersebut tiada.'),
+      tr('This export does not create or validate an SSM MBRS/XBRL submission.', 'Eksport ini tidak menghasilkan atau mengesahkan serah simpan SSM MBRS/XBRL.'),
+    ] },
+  ];
+  return {
+    lang: bm ? 'ms' : 'en', who, companyRegNo,
+    title: tr('Draft financial statements', 'Draf penyata kewangan'),
+    draft: tr('DRAFT — NOT APPROVED FOR ISSUE', 'DRAF — BELUM DILULUSKAN UNTUK DITERBITKAN'),
+    periodText: tr('Reporting period: ', 'Tempoh pelaporan: ') + start + ' – ' + end,
+    years: { current: year, prior },
+    notesTitle: tr('Draft notes and review points', 'Nota draf dan perkara semakan'),
+    labelCol: tr('Description', 'Keterangan'),
+    columns: periodCols,
+    sections: [
+      { key: 'position', title: tr('Statement of financial position', 'Penyata kedudukan kewangan'),
+        sheet: tr('Balance Sheet', 'Kedudukan Kewangan'), rows: position, columns: periodCols },
+      { key: 'profit', title: tr('Statement of profit or loss', 'Penyata untung rugi'),
+        sheet: tr('Income Statement', 'Penyata Pendapatan'), rows: profit, columns: periodCols },
+      { key: 'equity', title: tr(sole ? 'Owner equity movement' : 'Statement of changes in equity', sole ? 'Pergerakan ekuiti pemilik' : 'Penyata perubahan ekuiti'),
+        sheet: tr('Changes in Equity', 'Perubahan Ekuiti'), rows: equity, columns: [capitalLabel, retainedLabel, tr('Total equity', 'Jumlah ekuiti')], footnotes: equityNotes },
+      { key: 'cash', title: tr('Statement of cash flows (indirect)', 'Penyata aliran tunai (tidak langsung)'),
+        sheet: tr('Cash Flow', 'Aliran Tunai'), rows: cash, columns: periodCols,
+        footnotes: priorCash.status === 'verified'
+          ? [tr('Prior cash-flow summary matched to prior balance sheet cash. Source entered by preparer: ', 'Ringkasan aliran tunai terdahulu dipadankan dengan tunai kunci kira-kira. Sumber dimasukkan oleh penyedia: ') + priorCash.sourceRef + '.',
+            tr('Only opening/closing and net flow totals were supplied. Prior activity detail is not supplied; a dash is not zero.', 'Hanya baki awal/akhir dan jumlah aliran bersih diberikan. Butiran aktiviti terdahulu tidak diberikan; tanda sengkang bukan sifar.')]
+          : [tr('Prior-period cash flow activity and opening cash are not provided. The prior closing balance is shown only if supplied from prior financial position data. Dashes mean no comparative supplied, not zero.', 'Aktiviti aliran tunai dan baki awal tempoh terdahulu tidak diberikan. Baki penutup terdahulu dipaparkan hanya jika dibekalkan daripada kedudukan kewangan terdahulu. Tanda sengkang bermaksud data perbandingan tidak diberikan, bukan sifar.') ] },
+    ], notes, notesSheet: tr('Notes', 'Nota'),
+  };
+}
+
+export function renderStatutoryDraftHtml(model, kind = 'html') {
+  const rows = (values, heading) => '<tr class="' + escape(heading || '') + '">' + values.map((v, j) =>
+    '<td class="' + (j ? 'n' : '') + '">' + (j ? escape(asMoney(v)) : escape(v)) + '</td>'
+  ).join('') + '</tr>';
+  const table = (columns, data) => '<table><thead><tr><th>' + escape(model.labelCol) + '</th>' +
+    columns.map(c => '<th class="n">' + escape(c) + '</th>').join('') + '</tr></thead><tbody>' +
+    data.map(r => rows([r.label, ...r.values], r.kind)).join('') + '</tbody></table>';
+  const header = (title) => '<header><strong>' + escape(model.who) + '</strong>' +
+    (model.companyRegNo ? '<span> · ' + escape(model.companyRegNo) + '</span>' : '') +
+    '<p class="draft">' + escape(model.draft) + '</p><h1>' + escape(title) + '</h1><p>' + escape(model.periodText) + '</p></header>';
+  const footnotes = (xs = []) => xs.map(x => '<p class="note">' + escape(x) + '</p>').join('');
+  const style = '@page{size:A4;margin:15mm}body{font:11pt Arial,sans-serif;color:#243449;max-width:185mm;margin:auto}header{margin-bottom:12pt}.draft{font-size:10pt;color:#9a320f;font-weight:bold}h1{font-size:19pt;margin:8pt 0}h2{font-size:12pt;margin:13pt 0 5pt}table{width:100%;border-collapse:collapse;font-size:9.5pt;margin:0 0 6pt}td,th{padding:3pt 5pt;text-align:left;border-bottom:1px solid #dee3ea}th{background:#edf2f6}.n{text-align:right;white-space:nowrap}.subtotal,.total,.heading{font-weight:bold}.heading,.total{background:#edf2f6}tr{page-break-inside:avoid}.page{page-break-before:always}.page:first-of-type{page-break-before:auto}.note{font-size:9pt;color:#405065;line-height:1.35}thead{display:table-header-group}';
+  const sections = model.sections.map(s => '<section class="page">' + header(s.title) + table(s.columns, s.rows) + footnotes(s.footnotes) + '</section>');
+  const notes = '<section class="page">' + header(model.notesTitle) + model.notes.map(n =>
+    '<h2>' + escape(n.title) + '</h2>' + (n.rows ? table(model.columns, n.rows) : '') + footnotes(n.paragraphs)
+  ).join('') + '</section>';
+  const ms = kind === 'word' ? ' xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"' : '';
+  return '<!doctype html><html lang="' + model.lang + '"' + ms + '><head><meta charset="utf-8"><title>' +
+    escape(model.who + ' · ' + model.title) + '</title><style>' + style + '</style></head><body>' +
+    sections.join('') + notes + '</body></html>';
+}
+
+export function statutoryDraftWorkbookRows(model) {
+  const header = title => [[model.who], [model.draft], [title], [model.periodText], []];
+  const format = rows => rows.map(r => [r.label, ...r.values]);
+  const sheets = model.sections.map(s => ({
+    name: s.sheet,
+    rows: [...header(s.title), [model.labelCol, ...s.columns], ...format(s.rows), [], ...(s.footnotes ?? []).map(n => [n])],
+  }));
+  sheets.push({
+    name: model.notesSheet,
+    rows: [...header(model.notesTitle), ...model.notes.flatMap(n => [
+      [n.title], ...(n.rows ? [[model.labelCol, ...model.columns], ...format(n.rows)] : []), ...n.paragraphs.map(p => [p]), [],
+    ])],
+  });
+  return sheets;
+}

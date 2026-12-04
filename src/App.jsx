@@ -1,5 +1,7 @@
 import React, { useState, useRef } from 'react';
 import * as XLSX from 'xlsx';
+import ManagementPlanning from './ManagementPlanning.jsx';
+import { annualActualCheck, cashOutlook, growthFromPositiveBase, moneyValue, monthlyComparison } from './managementPlanning.js';
 import { RESIDENT_RATE_TABLE, verifiedResidentYear, residentTax, smeEligibility, nonNegative, depreciationAddBack, splitAllowance, personalRebates } from './taxControls.js';
 
 const fmtR = v => v == null || !Number.isFinite(Number(v)) ? 'N/A' : Number(v).toFixed(2);
@@ -7,11 +9,14 @@ const EMPTY_SME_REVIEW = { confirmed: false, incorporatedResident: false, groupC
 
 import { getCaBasisPeriod, nonnegativeNumber, summariseCapitalAllowance } from './capitalAllowance.js';
 import { belongsToStatement, planStatementImport } from './bankImport.js';
-import { validateSessionCollections, calculateOpenItemAgeing } from './reportControls.js';
+import { ledgerCode, chartLabelMap, closingTrialBalance, priorOpeningBalances, clearSettlementHint } from './ledgerAccounts.js';
+import { cashTransferCandidates, isPettyCashVoucher, matchCashTransfers, matchedCashTransferJournal } from './cashTransfers.js';
+import { calculateOpenItemAgeing } from './reportControls.js';
+import { buildStatutoryDraft, newPriorCashDraft, priorFinancialEvidence, renderStatutoryDraftHtml, statutoryDraftWorkbookRows, verifyPriorCashFlow } from './statutoryDraft.js';
 
-const draftReportLabel = (isEN) => isEN ? 'DRAFT — NOT APPROVED FOR ISSUE' : 'DRAF — BELUM DILULUSKAN UNTUK DITERBITKAN';
 import { documentPostings, inventoryPosting, controlDifferences, pair, moneyRound } from './accrualPostings.js';
 import { excelBankSheetToCsv, findOutOfPeriodTransactions, getReportingPeriod, parseBankPostedDate, reportingPeriodMonths } from './reportingPeriod.js';
+import { newWorkspaceId, normalizeWorkspace, SESSION_VERSION, snapshotMatchesWorkspace } from './sessionWorkspace.js';
 
 // ============================================
 // Management Account Automation — MAA V1.0
@@ -38,7 +43,7 @@ import { excelBankSheetToCsv, findOutOfPeriodTransactions, getReportingPeriod, p
 //             account DR movements in TB. Financing Activities now correctly shows
 //             owner drawings as a cash outflow.
 // ============================================
-const APP_VERSION = 'ashcore V1.1';
+const APP_VERSION = 'ashcore V1.2 RC';
 
 // Company Types Configuration
 // V10: Updated Malaysian corporate tax rates (YA2023 onwards)
@@ -269,15 +274,10 @@ const CHART_OF_ACCOUNTS = {
   // TAX (9000-9999)
   '9000': { name: 'Income Tax Expense', type: 'tax', fsId: 'TAX_EXPENSE' },
   '9100': { name: 'Deferred Tax Expense', type: 'tax', fsId: 'TAX_EXPENSE', subAccount: true },
+  '9989': { name: 'Transfer Clearing (review)', type: 'review', fsId: 'TRANSFER_SUSPENSE' },
+  '9998': { name: 'Unclassified Suspense (review)', type: 'review', fsId: 'SUSPENSE' },
 };
 
-// Helper function to get GL code from FS ID
-const getGLCode = (fsId) => {
-  for (const [code, account] of Object.entries(CHART_OF_ACCOUNTS)) {
-    if (account.fsId === fsId && !account.subAccount) return code;
-  }
-  return null;
-};
 
 // Helper function to get account name from GL code
 const getAccountName = (glCode) => {
@@ -400,6 +400,7 @@ const FS_STRUCTURE = {
       //            not equity. It only becomes equity via a proper share issuance.
       { id: 'SHARE_CAPITAL', label: 'Share Capital', glCode: '3000', kw: ['capital injection', 'share capital', 'shareholder fund', 'capital contribution', 'paid up capital'], classCode: 'CAPITAL' },
       { id: 'RETAINED_PROFITS', label: 'Retained Profits', glCode: '3100', kw: [] },
+      { id: 'RESERVES', label: 'Reserves', glCode: '3200', kw: [] },
       { id: 'CURRENT_YEAR_PROFIT', label: 'Current Year Profit/(Loss)', glCode: '3100', kw: [] }, // Computed, same GL as retained
     ],
   },
@@ -475,13 +476,20 @@ const FSEngine = {
     // Note: FS_STRUCTURE.other already processed at Priority 2 above
     return rules;
   })(),
-  classify(desc) {
+  classify(desc, amount) {
+    const explicit = clearSettlementHint(desc, amount);
+    if (explicit && Object.hasOwn(this.rules, explicit)) return { code: explicit, type: this.rules[explicit].type };
     if (!desc) return { code: 'SUSPENSE', type: 'suspense' };
     const d = desc.toLowerCase();
     for (const [code, rule] of Object.entries(this.rules)) {
       if (rule.kw.some(k => d.includes(k))) return { code, type: rule.type };
     }
     return { code: 'SUSPENSE', type: 'suspense' };
+  },
+  resolveClassification(tx) {
+    const raw = tx.classification;
+    const code = raw ? (CLASS_ALIAS[raw] || raw) : null;
+    return code ? { code, type: this.rules[code]?.type || 'suspense' } : this.classify(tx.description, tx.amount);
   },
   createJE(tx, cls) {
     const entries = [], amt = Math.abs(tx.amount || 0), isIn = (tx.amount || 0) > 0;
@@ -490,28 +498,22 @@ const FSEngine = {
     // CASH VOUCHER SUPPORT: Determine money account
     // ============================================
     const CASH_ACC = 'cash_on_hand'; // Petty cash GL account
-    const isCashVoucher = tx.source === 'Cash' || tx.source === 'CashVoucher' || tx.cashLedger === 'PETTY_CASH';
+    const isCashVoucher = isPettyCashVoucher(tx);
     const bankAcc = tx.bankAccount ? `bank_${tx.bankAccount.toLowerCase().replace(/\s+/g, '_')}` : 'bank';
     const moneyAcc = isCashVoucher ? CASH_ACC : bankAcc; // Use cash_on_hand for cash vouchers
     
     // ============================================
     // CASH TRANSFER HANDLING (Bank <-> Cash)
     // ============================================
-    if (cls.type === 'cash_transfer' || tx.transferDirection) {
-      // These are internal transfers - no P&L impact
-      if (tx.transferDirection === 'bank_to_cash') {
-        // ATM withdrawal: Dr Cash on Hand, Cr Bank
-        entries.push({ acc: CASH_ACC, dr: amt, cr: 0 }, { acc: bankAcc, dr: 0, cr: amt });
-      } else if (tx.transferDirection === 'cash_to_bank') {
-        // Cash deposit: Dr Bank, Cr Cash on Hand
-        entries.push({ acc: bankAcc, dr: amt, cr: 0 }, { acc: CASH_ACC, dr: 0, cr: amt });
-      } else {
-        // Generic transfer - use suspense
-        entries.push({ acc: moneyAcc, dr: isIn ? amt : 0, cr: isIn ? 0 : amt }, { acc: 'transfer_suspense', dr: isIn ? 0 : amt, cr: isIn ? amt : 0 });
-      }
-      return { date: tx.date || '', desc: tx.description || '', ref: tx.reference || '', entries, cls: cls.code, source: tx.source || 'Manual', bank: tx.bankAccount || 'Default', documentType: isCashVoucher ? 'CV' : 'BT' };
+    if (cls.type === 'cash_transfer') {
+      // In an incomplete draft keep the actual bank movement visible, but do
+      // not invent a petty-cash counterpart. The specific row blocks exports.
+      entries.push({ acc: bankAcc, dr: isIn ? amt : 0, cr: isIn ? 0 : amt },
+        { acc: 'transfer_suspense', dr: isIn ? 0 : amt, cr: isIn ? amt : 0 });
+      return { date: tx.date || '', desc: tx.description || '', ref: tx.reference || '', entries,
+        cls: cls.code, source: tx.source || 'Manual', bank: tx.bankAccount || 'Default', documentType: 'BT' };
     }
-    
+
     // ============================================
     // STANDARD JE CREATION (now uses moneyAcc)
     // ============================================
@@ -722,6 +724,9 @@ const FSEngine = {
       else if (acc === 'deferred_tax') {
         bs.defTax -= r.cl;
       }
+      else if (acc === 'tax_prepaid') {
+        bs.taxPrepaid = (bs.taxPrepaid || 0) + r.cl;
+      }
       // Current Liabilities
       else if (acc === 'loan' || acc === 'short_term_loan') {
         bs.borr -= r.cl; // Offset repayments against other aliases for the same loan class
@@ -759,6 +764,9 @@ const FSEngine = {
       }
       else if (acc === 'retained_profits' || acc === 'retained_earnings') {
         bs.ret -= r.cl;
+      }
+      else if (acc === 'reserves') {
+        bs.reserves = (bs.reserves || 0) - r.cl;
       }
       // BUG FIX: Drawings have a debit balance (r.cl > 0) and must reduce equity.
       // Previously ignored, causing BS Assets > L+E by the drawings amount every period.
@@ -799,7 +807,7 @@ const FSEngine = {
 
     // Total Equity = Share Capital + Opening Retained + Current Year Profit − Drawings
     // BUG FIX: Drawings (debit balance) must be deducted from equity so BS balances.
-    bs.totE = bs.cap + bs.ret + bs.cyp - (bs.drawings || 0);
+    bs.totE = bs.cap + bs.ret + (bs.reserves || 0) + bs.cyp - (bs.drawings || 0);
     
     // Prior Year Income Statement
     if (priorIS) {
@@ -831,10 +839,11 @@ const FSEngine = {
       bs.py_tr = parseFloat(priorBS.trade_receivables) || 0;
       bs.py_or = parseFloat(priorBS.other_receivables) || 0;
       bs.py_cash = parseFloat(priorBS.bank) || 0;
+      bs.py_taxPrepaid = parseFloat(priorBS.tax_prepaid) || 0;
       
       // Calculate totals
       bs.py_totNCA = bs.py_ppe + bs.py_intangibles + bs.py_investments;
-      bs.py_totCA = bs.py_cash + bs.py_tr + bs.py_or + bs.py_inv;
+      bs.py_totCA = bs.py_cash + bs.py_tr + bs.py_or + bs.py_inv + bs.py_taxPrepaid;
       bs.py_totA = bs.py_totNCA + bs.py_totCA;
       
       // Liabilities
@@ -844,10 +853,11 @@ const FSEngine = {
       bs.py_tp = parseFloat(priorBS.trade_payables) || 0;
       bs.py_op = parseFloat(priorBS.other_payables) || 0;
       bs.py_taxPay = parseFloat(priorBS.tax_payable) || 0;
+      bs.py_gstSst = parseFloat(priorBS.gst_sst) || 0;
       bs.py_borr = bs.py_ltLoan + bs.py_loan; // Combined borrowings for display
       
       bs.py_totNCL = bs.py_ltLoan + bs.py_defTax;
-      bs.py_totCL = bs.py_loan + bs.py_tp + bs.py_op + bs.py_taxPay;
+      bs.py_totCL = bs.py_loan + bs.py_tp + bs.py_op + bs.py_taxPay + bs.py_gstSst;
       bs.py_totL = bs.py_totNCL + bs.py_totCL;
       
       // Equity
@@ -967,24 +977,23 @@ const FSEngine = {
   },
   process(txs, ob, priorIS, priorBS, taxCalculator, options) {
     const jes = [], susp = [];
-    for (const tx of txs) { 
-      // Resolve classification alias (e.g., PURCHASES -> PURCHASE)
-      const rawClassification = tx.classification;
-      const canonicalCode = rawClassification ? (CLASS_ALIAS[rawClassification] || rawClassification) : null;
-      
-      // Use manual classification if available, otherwise auto-classify
-      let c = canonicalCode 
-        ? { code: canonicalCode, type: this.rules[canonicalCode]?.type || 'suspense' }
-        : this.classify(tx.description); 
-      
+    const transfers = matchCashTransfers(txs, options.banks || [], tx => this.resolveClassification(tx).type === 'cash_transfer');
+    const transferBankByIndex = new Map(transfers.statements.map(row => [row.index, row.bank]));
+    for (const [i, tx] of txs.entries()) {
+      if (transfers.consumedVouchers.has(i) || transfers.blockedBankIndices.has(i)) continue;
+      if (transfers.byStatement.has(i)) {
+        jes.push(matchedCashTransferJournal(tx, transfers.byStatement.get(i)));
+        continue;
+      }
+      let c = this.resolveClassification(tx);
       if (options.sole && c.code === 'TAX_PAYMENT') c = { code: 'DRAWINGS', type: 'drawings' };
-      // Create JE with resolved classification
-      const txResolved = { ...tx, classification: c.code };
-      jes.push(this.createJE(txResolved, c)); 
-      if (c.type === 'suspense') susp.push(tx); 
+      const bank = transferBankByIndex.get(i);
+      jes.push(this.createJE({ ...tx, classification: c.code, ...(bank ? { bankAccount: bank.name } : {}) }, c));
+      if (c.type === 'suspense') susp.push(tx);
     }
-    
+
     const { entries, issues } = documentPostings(options);
+    issues.push(...transfers.issues);
     jes.push(...entries);
     let tb = this.buildTB(jes, ob);
     const inventory = inventoryPosting(tb, options.inventoryCount, options.period);
@@ -1021,6 +1030,12 @@ const FSEngine = {
   }
 };
 
+const ruleGLCodes = Object.fromEntries(
+  [...Object.values(FS_STRUCTURE.income).flat(), ...Object.values(FS_STRUCTURE.balance).flat(), ...FS_STRUCTURE.other]
+    .filter(item => item.glCode && !item.isComputed)
+    .map(item => [item.id.toLowerCase(), item.glCode])
+);
+const chartCodeFor = key => ledgerCode(key, ruleGLCodes);
 const postingAccounts = Object.fromEntries(Object.entries(FSEngine.rules)
   .filter(([, rule]) => ['revenue','cogs','expense','other_income','other_expense','finance'].includes(rule.type))
   .map(([code, rule]) => [code.toLowerCase(), rule.label || code.replaceAll('_',' ')]));
@@ -1431,7 +1446,19 @@ const sampleTxs = [
 
 export default function App() {
   const [tab, setTab] = useState('setup');
+  const [workspaceId, setWorkspaceId] = useState(newWorkspaceId);
+  const workspaceEpoch = useRef(0);
+  const sessionLoadLock = useRef(false);
   const [companyType, setCompanyType] = useState('');
+  const [chartLabels, setChartLabels] = useState({});
+  const accountLabel = (key, code = chartCodeFor(key)) => {
+    if (code === '1920') return key.replace(/^bank_/, '').replaceAll('_', ' ');
+    return chartLabelMap(chartLabels)[code] || CHART_OF_ACCOUNTS[code]?.name || key;
+  };
+  const choiceText = code => {
+    const gl = chartCodeFor(code.toLowerCase());
+    return [gl, chartLabelMap(chartLabels)[gl] || FSEngine.rules[code]?.label || code].filter(Boolean).join(' · ');
+  };
   const [companyName, setCompanyName] = useState('');
   const [companyRegNo, setCompanyRegNo] = useState('');
   const [financialYearEnd, setFinancialYearEnd] = useState('12'); // Month (1-12)
@@ -1455,6 +1482,7 @@ export default function App() {
   const bankImportLock = useRef(false);
   const priorFSYearRef = useRef(null); // For priorFSYear
   const [priorFSYear, setPriorFSYear] = useState(new Date().getFullYear() - 1);
+  const [priorCashFlow, setPriorCashFlow] = useState(newPriorCashDraft);
   const [priorFSApplied, setPriorFSApplied] = useState(false); // Track if prior FS applied
   const [currentYear, setCurrentYear] = useState(new Date().getFullYear());
   const [showExportModal, setShowExportModal] = useState(false);
@@ -1491,20 +1519,8 @@ export default function App() {
   // ========== V9: Persistent Asset ID Generation ==========
   const didMigratePpeIdsRef = useRef(false);
   
-  // Generate a unique persistent asset ID (PPE-YYYY-NNNNNN)
-  const nextAssetId = () => {
-    const key = "ashcore_ppe_seq";
-    const seq = Number(localStorage.getItem(key) || "0") + 1;
-    localStorage.setItem(key, String(seq));
-    const year = new Date().getFullYear();
-    return `PPE-${year}-${String(seq).padStart(6, "0")}`;
-  };
-  
-  // ========== V9: CA Rates Configuration State ==========
-  const [caRatesConfig, setCaRatesConfig] = useState(null); // null = use defaults
-  const [effectiveTaxYear, setEffectiveTaxYear] = useState(new Date().getFullYear());
-  const [showCaRatesEditor, setShowCaRatesEditor] = useState(false);
-  
+  const nextAssetId = () => `PPE-${currentYear}-${newWorkspaceId()}`;
+
   // FS Snapshots - Delivered packs for versioning
   const [fsSnapshots, setFsSnapshots] = useState([]);
   const [showSnapshotModal, setShowSnapshotModal] = useState(false);
@@ -1837,289 +1853,31 @@ export default function App() {
   // ============================================
   // DASHBOARD METRICS COMPUTATION
   // ============================================
-  const computeDashboardMetrics = () => {
-    if (!res) return null;
-    
-    // Income Statement figures (correct field names from res)
-    const revenue = res.is.rev || 0;
-    const cogs = res.is.cos || 0;
-    const grossProfit = res.is.gp || 0;
-    const otherIncome = res.is.oi || 0;
-    const adminExpenses = res.is.adm || 0;
-    const financeExpenses = res.is.fin || 0;
-    const operatingProfit = grossProfit + otherIncome - adminExpenses;
-    const pbt = res.is.pbt || 0;
-    const tax = res.is.tax || 0;
-    const pat = res.is.np || 0;
-    
-    // Balance Sheet figures (correct field names from res)
-    const totalAssets = res.bs.totA || 0;
-    const totalLiabilities = res.bs.totL || 0;
-    const totalEquity = res.bs.totE || 0;
-    const currentAssets = res.bs.totCA || 0;
-    const currentLiabilities = res.bs.totCL || (res.bs.tp || 0) + (res.bs.borr || 0) + (res.bs.op || 0) + (res.bs.taxPay || 0);
-    const nonCurrentAssets = res.bs.totNCA || 0;
-    const nonCurrentLiabilities = res.bs.totNCL || (res.bs.ltl || 0);
-    
-    // Working capital items from subledgers
-    const arTotal = tradeReceivables.reduce((sum, r) => sum + (parseFloat(r.amount) || 0) - (parseFloat(r.paid) || 0), 0);
-    const apTotal = tradePayables.reduce((sum, p) => sum + (parseFloat(p.amount) || 0) - (parseFloat(p.paid) || 0), 0);
-    const inventoryTotal = inventoryLedger.reduce((sum, i) => sum + ((parseFloat(i.qty) || 0) * (parseFloat(i.unitCost) || 0)), 0);
-    const cashTotal = cashBankLedger.reduce((sum, c) => sum + (parseFloat(c.closingBalance) || 0), 0);
-    
-    // Prior year figures (correct field names)
-    const pyRevenue = res.is.py_rev || 0;
-    const pyPat = res.is.py_np || 0;
-    const pyGp = res.is.py_gp || 0;
-    const pyTotalAssets = res.bs.py_totA || 0;
-    const pyTotalEquity = res.bs.py_totE || 0;
-    
-    // ============================================
-    // KEY RATIOS & KPIs
-    // ============================================
-    
-    // Profitability Ratios
-    const grossMargin = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
-    const netMargin = revenue > 0 ? (pat / revenue) * 100 : 0;
-    const operatingMargin = revenue > 0 ? (operatingProfit / revenue) * 100 : 0;
-    const roe = totalEquity > 0 ? (pat / totalEquity) * 100 : 0;
-    const roa = totalAssets > 0 ? (pat / totalAssets) * 100 : 0;
-    
-    // Liquidity Ratios — null means N/A (no current liabilities, ratio is not meaningful)
-    const currentRatio = currentLiabilities > 0 ? currentAssets / currentLiabilities : null;
-    const quickRatio   = currentLiabilities > 0 ? (currentAssets - inventoryTotal) / currentLiabilities : null;
-    const cashRatio    = currentLiabilities > 0 ? cashTotal / currentLiabilities : null;
-    
-    // Efficiency Ratios (Days)
-    const dso = revenue > 0 ? (arTotal / revenue) * 365 : 0;
-    const dpo = cogs > 0 ? (apTotal / cogs) * 365 : 0;
-    const dio = cogs > 0 ? (inventoryTotal / cogs) * 365 : 0;
-    const ccc = dso + dio - dpo;
-    
-    // Leverage Ratios
-    const debtToEquity = totalEquity > 0 ? totalLiabilities / totalEquity : 0;
-    const debtToAssets = totalAssets > 0 ? totalLiabilities / totalAssets : 0;
-    
-    // Growth (vs Prior Year)
-    const revenueGrowth = pyRevenue > 0 ? ((revenue - pyRevenue) / pyRevenue) * 100 : 0;
-    const profitGrowth = pyPat !== 0 ? ((pat - pyPat) / Math.abs(pyPat)) * 100 : (pat > 0 ? 100 : 0);
-    const assetGrowth = pyTotalAssets > 0 ? ((totalAssets - pyTotalAssets) / pyTotalAssets) * 100 : 0;
-    const equityGrowth = pyTotalEquity > 0 ? ((totalEquity - pyTotalEquity) / pyTotalEquity) * 100 : 0;
-    
-    // Working Capital
-    const workingCapital = currentAssets - currentLiabilities;
-    
-    // ============================================
-    // DETAILED INSIGHTS (Auto-generated commentary)
-    // ============================================
-    const insights = [];
-    
-    // === PROFITABILITY INSIGHTS ===
-    if (pat > 0) {
-      insights.push({ 
-        type: 'success', 
-        icon: '✅', 
-        category: 'Profitability',
-        title: 'Profitable Operation',
-        text: `The company generated a net profit of RM ${fmt(pat)} for FY${currentYear}.`,
-        detail: `Net profit margin is ${netMargin.toFixed(1)}%, meaning RM ${(netMargin/100).toFixed(2)} is retained from every RM 1 of revenue.`
-      });
-    } else if (pat < 0) {
-      insights.push({ 
-        type: 'danger', 
-        icon: '🔴', 
-        category: 'Profitability',
-        title: 'Loss-Making Operation',
-        text: `The company incurred a net loss of RM ${fmt(Math.abs(pat))} for FY${currentYear}.`,
-        detail: `Urgent review of cost structure and revenue streams recommended. Consider cost-cutting measures or pricing strategy revision.`
-      });
-    }
-    
-    if (grossMargin < 20 && revenue > 0) {
-      insights.push({ 
-        type: 'warning', 
-        icon: '⚠️', 
-        category: 'Profitability',
-        title: 'Low Gross Margin',
-        text: `Gross margin is ${grossMargin.toFixed(1)}% which is below industry standard (20-30%).`,
-        detail: `This may indicate: (1) High cost of goods, (2) Pricing pressure, (3) Inefficient production. Review supplier contracts and pricing strategy.`
-      });
-    } else if (grossMargin > 40 && revenue > 0) {
-      insights.push({ 
-        type: 'success', 
-        icon: '💪', 
-        category: 'Profitability',
-        title: 'Strong Gross Margin',
-        text: `Excellent gross margin at ${grossMargin.toFixed(1)}%.`,
-        detail: `The company maintains strong pricing power and/or efficient cost management. This provides buffer for operating expenses.`
-      });
-    }
-    
-    // === GROWTH INSIGHTS ===
-    if (revenueGrowth > 15) {
-      insights.push({ 
-        type: 'success', 
-        icon: '📈', 
-        category: 'Growth',
-        title: 'Strong Revenue Growth',
-        text: `Revenue grew ${revenueGrowth.toFixed(1)}% from RM ${fmt(pyRevenue)} to RM ${fmt(revenue)}.`,
-        detail: `This growth rate exceeds typical market growth. Assess if growth is sustainable and whether infrastructure can support continued expansion.`
-      });
-    } else if (revenueGrowth < -10 && pyRevenue > 0) {
-      insights.push({ 
-        type: 'danger', 
-        icon: '📉', 
-        category: 'Growth',
-        title: 'Revenue Decline',
-        text: `Revenue declined ${Math.abs(revenueGrowth).toFixed(1)}% from RM ${fmt(pyRevenue)} to RM ${fmt(revenue)}.`,
-        detail: `Investigate causes: market conditions, lost customers, competitive pressure, or product lifecycle issues.`
-      });
-    }
-    
-    if (profitGrowth > 20 && pyPat > 0) {
-      insights.push({ 
-        type: 'success', 
-        icon: '🚀', 
-        category: 'Growth',
-        title: 'Profit Growth Momentum',
-        text: `Net profit increased ${profitGrowth.toFixed(1)}% year-on-year.`,
-        detail: `Profit growth outpacing revenue growth indicates improving operational efficiency and cost management.`
-      });
-    } else if (profitGrowth < -20 && pyPat > 0) {
-      insights.push({ 
-        type: 'danger', 
-        icon: '⚡', 
-        category: 'Growth',
-        title: 'Profit Erosion',
-        text: `Net profit declined ${Math.abs(profitGrowth).toFixed(1)}% year-on-year.`,
-        detail: `Profit declining faster than revenue suggests cost pressures or margin compression. Review expense categories.`
-      });
-    }
-    
-    // === LIQUIDITY INSIGHTS ===
-    if (currentRatio === null) {
-      insights.push({
-        type: 'success',
-        icon: '✅',
-        category: 'Liquidity',
-        title: 'No Current Liabilities',
-        text: `Current ratio is N/A — the company has no current liabilities.`,
-        detail: `With no short-term obligations, the liquidity ratio is not applicable. This is a strong position; all assets are equity-funded or long-term funded.`
-      });
-    } else if (currentRatio < 1) {
-      insights.push({
-        type: 'danger',
-        icon: '🚨',
-        category: 'Liquidity',
-        title: 'Liquidity Risk',
-        text: `Current ratio is ${currentRatio.toFixed(2)}x (below 1.0).`,
-        detail: `The company may struggle to meet short-term obligations. Current liabilities (RM ${fmt(currentLiabilities)}) exceed current assets (RM ${fmt(currentAssets)}). Consider: (1) Accelerating receivables collection, (2) Extending payables terms, (3) Short-term financing.`
-      });
-    } else if (currentRatio >= 1.5) {
-      insights.push({
-        type: 'success',
-        icon: '💰',
-        category: 'Liquidity',
-        title: 'Healthy Liquidity',
-        text: `Current ratio of ${currentRatio.toFixed(2)}x indicates strong short-term financial health.`,
-        detail: `Sufficient current assets to cover current liabilities. Working capital position is sound.`
-      });
-    } else if (currentRatio > 3) {
-      insights.push({
-        type: 'warning',
-        icon: '💭',
-        category: 'Liquidity',
-        title: 'Excess Liquidity',
-        text: `Current ratio of ${currentRatio.toFixed(2)}x may indicate excess idle assets.`,
-        detail: `Consider deploying excess cash into productive investments or returning to shareholders.`
-      });
-    }
-    
-    // === EFFICIENCY INSIGHTS ===
-    if (dso > 60 && revenue > 0) {
-      insights.push({ 
-        type: 'warning', 
-        icon: '⏰', 
-        category: 'Efficiency',
-        title: 'Slow Receivables Collection',
-        text: `Days Sales Outstanding is ${dso.toFixed(0)} days.`,
-        detail: `Cash is tied up in receivables. Review credit terms and collection procedures. Consider: (1) Tighter credit policy, (2) Early payment discounts, (3) Factoring.`
-      });
-    }
-    
-    if (dio > 90 && cogs > 0) {
-      insights.push({ 
-        type: 'warning', 
-        icon: '📦', 
-        category: 'Efficiency',
-        title: 'High Inventory Days',
-        text: `Days Inventory Outstanding is ${dio.toFixed(0)} days.`,
-        detail: `Inventory turnover is slow. Risk of obsolescence and storage costs. Review: (1) Demand forecasting, (2) SKU rationalization, (3) Supplier lead times.`
-      });
-    }
-    
-    // === LEVERAGE INSIGHTS ===
-    if (debtToEquity > 2) {
-      insights.push({ 
-        type: 'warning', 
-        icon: '⚖️', 
-        category: 'Leverage',
-        title: 'High Financial Leverage',
-        text: `Debt-to-equity ratio is ${debtToEquity.toFixed(2)}x.`,
-        detail: `Heavy reliance on debt financing increases financial risk and interest burden. Consider equity injection or debt reduction.`
-      });
-    } else if (debtToEquity < 0.5 && debtToEquity > 0) {
-      insights.push({ 
-        type: 'success', 
-        icon: '🛡️', 
-        category: 'Leverage',
-        title: 'Conservative Capital Structure',
-        text: `Low debt-to-equity ratio of ${debtToEquity.toFixed(2)}x.`,
-        detail: `Conservative financing provides financial flexibility. May consider strategic debt to optimize capital structure if growth opportunities exist.`
-      });
-    }
-    
-    // === RETURN INSIGHTS ===
-    if (roe > 15) {
-      insights.push({ 
-        type: 'success', 
-        icon: '🎯', 
-        category: 'Returns',
-        title: 'Strong Return on Equity',
-        text: `ROE of ${roe.toFixed(1)}% exceeds cost of equity benchmark.`,
-        detail: `Shareholders are earning attractive returns. The business is creating value above the opportunity cost of capital.`
-      });
-    } else if (roe < 8 && roe > 0) {
-      insights.push({ 
-        type: 'warning', 
-        icon: '📊', 
-        category: 'Returns',
-        title: 'Below-Average ROE',
-        text: `ROE of ${roe.toFixed(1)}% is below typical market returns.`,
-        detail: `Returns may not justify the risk of equity investment. Review business model efficiency and capital allocation.`
-      });
-    }
-    
-    return {
-      kpis: {
-        revenue, cogs, grossProfit, operatingProfit, pbt, tax, pat,
-        otherIncome, adminExpenses, financeExpenses,
-        totalAssets, totalLiabilities, totalEquity,
-        currentAssets, currentLiabilities, nonCurrentAssets, nonCurrentLiabilities,
-        arTotal, apTotal, inventoryTotal, cashTotal, workingCapital
-      },
-      ratios: {
-        grossMargin, netMargin, operatingMargin, roe, roa,
-        currentRatio, quickRatio, cashRatio,
-        dso, dpo, dio, ccc,
-        debtToEquity, debtToAssets,
-        revenueGrowth, profitGrowth, assetGrowth, equityGrowth
-      },
-      comparatives: {
-        pyRevenue, pyPat, pyGp, pyTotalAssets, pyTotalEquity
-      },
-      insights
-    };
+  const [managementPlan, setManagementPlan] = useState({});
+  const priorManagementAvailable = (items) => !isNewCompany && items.some(item => moneyValue(item.value) !== null);
+  const managementPeriodLabel = period => period ? period.start + ' to ' + period.end : 'Reporting dates unavailable';
+  const managementPlanningHtml = (isEN, fmtN) => {
+    const months = reportingPeriodMonths(bankReportingPeriod);
+    const makeTable = (headers, rows) => '<table><tr>' + headers.map(h => '<th>' + h + '</th>').join('') + '</tr>' +
+      rows.map(([label, ...values]) => '<tr><td>' + label + '</td>' + values.map(v => '<td class="r">' + fmtN(v) + '</td>').join('') + '</tr>').join('') + '</table>';
+    const metrics = [['revenue', isEN ? 'Revenue' : 'Hasil', res.is.rev], ['pbt', isEN ? 'Profit before tax' : 'Untung sebelum cukai', res.is.pbt]];
+    const tables = metrics.map(([metric, label, annual]) => {
+      const rows = monthlyComparison(months, managementPlan, metric);
+      const shown = rows.filter(row => [row.actual, row.budget, row.forecast].some(v => v !== null));
+      if (!shown.length) return '';
+      const diff = annualActualCheck(rows, annual);
+      return '<h3>' + label + '</h3><p>' + (diff === null ? (isEN ? 'Annual actual tie-out unavailable (missing months).' : 'Perbandingan sebenar tahunan tidak tersedia (bulan tidak lengkap).') :
+        (isEN ? 'Monthly actuals less generated FY figure: RM ' : 'Angka bulanan sebenar tolak angka tahun kewangan: RM ') + fmtN(diff)) + '</p>' +
+        makeTable(isEN ? ['Month', 'Actual', 'Budget', 'Forecast', 'Actual − Budget', 'Actual − Forecast'] : ['Bulan', 'Sebenar', 'Bajet', 'Ramalan', 'Sebenar − Bajet', 'Sebenar − Ramalan'],
+          shown.map(row => [row.label, row.actual, row.budget, row.forecast, row.vsBudget, row.vsForecast]));
+    }).join('');
+    const outlook = cashOutlook(managementPlan);
+    if (!tables && !outlook.length) return '';
+    return '<p>' + (isEN ? 'Manually entered planning figures; not posted to the ledger. Blank values are unavailable. All amounts in RM.' :
+      'Angka perancangan dimasukkan secara manual dan tidak dipos ke lejar. Nilai kosong tidak tersedia. Semua amaun dalam RM.') + '</p>' +
+      tables + (outlook.length ? '<h3>' + (isEN ? 'Three-month cash scenario (not actual)' : 'Senario tunai tiga bulan (bukan angka sebenar)') + '</h3>' +
+      makeTable(isEN ? ['Month', 'Opening cash', 'Receipts', 'Payments', 'Projected closing'] : ['Bulan', 'Baki pembuka', 'Terimaan', 'Bayaran', 'Unjuran baki penutup'],
+        outlook.map(row => [row.key, row.opening, row.receipts, row.payments, row.closing])) : '');
   };
 
   // Bank Accounts
@@ -2535,40 +2293,8 @@ export default function App() {
     'SMALL_VALUE': { ia: 0, aa: 100, label: 'Small Value Asset (<RM2000)' }, // Full write-off
   };
   
-  // ========== V9: CA Rates Configuration System ==========
-  // Load CA rates from localStorage or use defaults
-  const getCaRatesStorageKey = (year) => `ashcore_ca_rates_${year}`;
-  
-  // Get effective CA rates for a given year (with fallback to defaults)
-  const getCaRates = (year) => {
-    const key = getCaRatesStorageKey(year);
-    try {
-      const stored = localStorage.getItem(key);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        // Merge with defaults to ensure all categories exist
-        const merged = { ...DEFAULT_CA_RATES };
-        Object.keys(parsed).forEach(cat => {
-          if (merged[cat]) {
-            merged[cat] = { ...merged[cat], ...parsed[cat] };
-          } else {
-            merged[cat] = parsed[cat];
-          }
-        });
-        return { rates: merged, isDefault: false };
-      }
-    } catch (e) {
-      console.warn('[V9] Error loading CA rates from localStorage:', e);
-    }
-    return { rates: DEFAULT_CA_RATES, isDefault: true };
-  };
-  
-  // Keep report freshness tracking aligned with the year used by the CA engine.
-  React.useEffect(() => {
-    const { rates, isDefault } = getCaRates(currentYear);
-    setCaRatesConfig(isDefault ? null : rates);
-  }, [currentYear]);
-
+  // Old per-browser/per-year CA rate tables are intentionally not read.
+  // The published table and the reviewed inputs saved on each asset drive CA.
   // Tax qualification fields are kept on the original PPE or manual row.
   const [caScheduleItems, setCaScheduleItems] = useState([]);
   const getCaPeriod = () => getCaBasisPeriod({
@@ -2618,7 +2344,7 @@ export default function App() {
   const getCapitalAllowanceSummary = () => {
     const period = getCaPeriod();
     return summariseCapitalAllowance(
-      getFinalCaItems(), period, getCaRates(currentYear).rates,
+      getFinalCaItems(), period, DEFAULT_CA_RATES,
       taxSettings.corporateDeductions?.capitalAllowanceManual
     );
   };
@@ -2836,18 +2562,14 @@ export default function App() {
     if (cashAccount) {
       // For cash account, use manual entry or calculate from cash vouchers
       const cashOpening = parseFloat(cashAccount.openingBalance) || 0;
-      // Sum cash vouchers (cashTxs)
-      let cashIn = 0;
-      let cashOut = 0;
-      cashTxs.forEach(tx => {
-        const amt = parseFloat(tx.amount) || 0;
-        if (tx.type === 'in' || tx.type === 'bank_to_cash') {
-          cashIn += amt;
-        } else if (tx.type === 'out' || tx.type === 'cash_to_bank') {
-          cashOut += amt;
-        }
-      });
-      cashClosing = cashOpening + cashIn - cashOut;
+      const matches = matchCashTransfers(
+        [...txs, ...cashTxs], banks, tx => FSEngine.resolveClassification(tx).type === 'cash_transfer');
+      const postedTransfers = new Set([...matches.byStatement.values()].map(match => match.voucher));
+      const movement = cashTxs.reduce((total, tx) => {
+        if ((tx.transferDirection || tx.classification === 'CASH_TRANSFER') && !postedTransfers.has(tx)) return total;
+        return total + (Number(tx.amount) || 0);
+      }, 0);
+      cashClosing = cashOpening + movement;
     }
     
     // V10: Total cash & bank - USE LEDGER CLOSING (bank statement balance) as source of truth
@@ -2945,7 +2667,8 @@ export default function App() {
   // Parse uploaded Prior FS file (CSV/Excel)
   const handlePriorFSUpload = async (e) => {
     const file = e.target.files[0];
-    if (!file) return;
+    if (!file || sessionLoadLock.current) return;
+    const epoch = workspaceEpoch.current;
     
     setPriorFSFile(file);
     const fileName = file.name.toLowerCase();
@@ -2954,6 +2677,7 @@ export default function App() {
       if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
         // Excel file - read all sheets
         const arrayBuffer = await file.arrayBuffer();
+        if (epoch !== workspaceEpoch.current) return;
         const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
         const data = [];
         
@@ -3015,6 +2739,7 @@ export default function App() {
       } else {
         // CSV/TXT file
         const text = await file.text();
+        if (epoch !== workspaceEpoch.current) return;
         const lines = text.split('\n').filter(l => l.trim());
         const data = [];
         
@@ -3046,6 +2771,7 @@ export default function App() {
         setLogs(prev => [...prev, { t: 'ok', m: `✓ Parsed ${data.length} line items from ${file.name}` }]);
       }
     } catch (err) {
+      if (epoch !== workspaceEpoch.current) return;
       setLogs(prev => [...prev, { t: 'err', m: `✗ Error reading file: ${err.message}` }]);
     }
   };
@@ -3207,7 +2933,7 @@ export default function App() {
     calc.ppe = 0;        // NBV (computed)
     calc.intangibles = 0; calc.investments = 0;
     calc.bank = 0; calc.tr = 0; calc.or = 0; calc.inv = 0; 
-    calc.ltLoan = 0; calc.defTax = 0;
+    calc.ltLoan = 0; calc.defTax = 0; calc.taxPrepaid = 0;
     calc.loan = 0; calc.tp = 0; calc.op_pay = 0; calc.taxPay = 0; calc.gstSst = 0;
     calc.cap = 0; calc.ret = 0; calc.reserves = 0;
     
@@ -3234,6 +2960,7 @@ export default function App() {
       if (item.id === 'INTANGIBLES') calc.intangibles = val;
       if (item.id === 'INVESTMENTS') calc.investments = val;
       if (item.id === 'CASH_BANK') calc.bank = val;
+      if (item.id === 'TAX_PREPAID') calc.taxPrepaid = val;
       if (item.id === 'TRADE_RECEIVABLES') calc.tr = val;
       if (item.id === 'OTHER_RECEIVABLES') calc.or = val;
       if (item.id === 'INVENTORY') calc.inv = val;
@@ -3246,6 +2973,7 @@ export default function App() {
       if (item.id === 'GST_SST_PAYABLE') calc.gstSst = val;
       if (item.id === 'SHARE_CAPITAL') calc.cap = val;
       if (item.id === 'RETAINED_PROFITS') calc.ret = val;
+      if (item.id === 'RESERVES') calc.reserves = val;
     });
     
     // V10: Calculate PPE NBV from Cost - Acc Dep if using new structure
@@ -3258,7 +2986,7 @@ export default function App() {
     calc.totE = calc.equity;
     calc.totLE = calc.totL + calc.totE;
     calc.diff = calc.totA - calc.totLE; // Difference should be 0
-    calc.balanced = Math.abs(calc.diff) < 1;
+    calc.balanced = Math.abs(calc.diff) < 0.01;
     
     return calc;
   })();
@@ -3292,6 +3020,8 @@ export default function App() {
     trade_payables: String(priorCalc.tp),
     other_payables: String(priorCalc.op_pay),
     tax_payable: String(priorCalc.taxPay),
+    tax_prepaid: String(priorCalc.taxPrepaid),
+    gst_sst: String(priorCalc.gstSst),
     share_capital: String(priorCalc.cap),
     retained_profits: String(priorCalc.ret),
     reserves: String(priorCalc.reserves),
@@ -3299,9 +3029,14 @@ export default function App() {
 
   // Add bank account
   const addBank = () => {
-    if (newBank.name) {
-      const id = newBank.name.toLowerCase().replace(/\s+/g, '_');
-      setBanks(prev => [...prev, { id, name: newBank.name, accNo: newBank.accNo }]);
+    const name = newBank.name.trim();
+    if (name) {
+      const id = name.toLowerCase().replace(/\s+/g, '_');
+      if (banks.some(b => b.id === id || b.name.trim().toLowerCase().replace(/\s+/g, '_') === id)) {
+        alert('Use a distinct name for each bank account.');
+        return;
+      }
+      setBanks(prev => [...prev, { id, name, accNo: newBank.accNo }]);
       // Initialize statements tracking for this bank
       const stmts = {};
       MONTHS.forEach(m => { stmts[m] = { uploaded: false, txCount: 0, file: null }; });
@@ -3388,7 +3123,7 @@ export default function App() {
   const handleFileUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!files.length || !selectedBank || !activeStatementMonth || bankImportLock.current) return;
+    if (!files.length || !selectedBank || !activeStatementMonth || bankImportLock.current || sessionLoadLock.current) return;
     bankImportLock.current = true;
     setBusy(true);
     const scope = openStatementScope();
@@ -3440,7 +3175,7 @@ export default function App() {
   };
 
   const parsePastedText = () => {
-    if (!pdfText.trim() || !selectedBank || !activeStatementMonth || bankImportLock.current) return;
+    if (!pdfText.trim() || !selectedBank || !activeStatementMonth || bankImportLock.current || sessionLoadLock.current) return;
     const scope = openStatementScope();
     const fileName = 'Pasted PDF text';
     const parsed = parseCSVText(pdfText, fileName, scope.bankName, scope.month, bankReportingPeriod);
@@ -3450,54 +3185,20 @@ export default function App() {
     if (plan.status === 'imported') setPdfText('');
   };
 
-  // Apply prior year FS to opening balances
+  // Prior financial statements give aggregate cash; separate GL balances must be retained or entered explicitly.
   const applyPriorFS = () => {
-    const newOB = {};
-    
-    // V10: PPE with proper cost and accumulated depreciation breakdown
-    const ppeCost = parseFloat(priorBS.ppe_cost) || 0;
-    const ppeAccDep = parseFloat(priorBS.ppe_acc_dep) || 0;
-    const ppeNBV = parseFloat(priorBS.ppe) || 0;
-    
-    if (ppeCost > 0) {
-      // V10: User entered PPE Cost and Acc Dep separately - use them
-      newOB.fixed_asset = ppeCost;
-      newOB.accumulated_depreciation = -ppeAccDep; // Store as credit (negative)
-      setLogs(prev => [...prev, { t: 'ok', m: `✓ PPE set with Cost RM${ppeCost.toLocaleString()} and Acc Dep RM${ppeAccDep.toLocaleString()}` }]);
-    } else if (ppeNBV > 0) {
-      // Legacy: Only NBV provided - set as cost with zero acc dep
-      newOB.fixed_asset = ppeNBV;
-      newOB.accumulated_depreciation = 0;
-      setLogs(prev => [...prev, { t: 'warn', m: `⚠ PPE set as NBV only. Enter Cost and Acc Dep separately for accurate depreciation.` }]);
+    const mapped = new Set(Object.values(FS_STRUCTURE.balance).flat().map(item => item.id));
+    const unposted = priorBSItems.filter(item => Number(item.value) && (item.custom || !mapped.has(item.id)));
+    if (unposted.length) {
+      alert(`Map these prior-year balances to valid chart lines before applying: ${unposted.map(item=>item.label).join(', ')}.`);
+      return;
     }
-    
-    if (priorBS.trade_receivables) newOB.trade_receivables = parseFloat(priorBS.trade_receivables) || 0;
-    if (priorBS.inventory) newOB.inventory = parseFloat(priorBS.inventory) || 0;
-    if (priorBS.other_receivables) newOB.other_receivables = parseFloat(priorBS.other_receivables) || 0;
-    
-    // Distribute bank balance across bank accounts or use single bank
-    if (priorBS.bank) {
-      if (banks.length > 0) {
-        // For simplicity, put all in first bank account
-        newOB[`bank_${banks[0].name.toLowerCase().replace(/\s+/g, '_')}`] = parseFloat(priorBS.bank) || 0;
-      } else {
-        newOB.bank = parseFloat(priorBS.bank) || 0;
-      }
+    const {balances,issue} = priorOpeningBalances(priorBS, ob, banks);
+    if (issue) {
+      alert(issue);
+      return;
     }
-    
-    // Liabilities - stored as negative (credit) balances
-    if (priorBS.long_term_loan) newOB.long_term_loan = -(parseFloat(priorBS.long_term_loan) || 0);
-    if (priorBS.loan) newOB.loan = -(parseFloat(priorBS.loan) || 0);
-    if (priorBS.trade_payables) newOB.trade_payables = -(parseFloat(priorBS.trade_payables) || 0);
-    if (priorBS.other_payables) newOB.other_payables = -(parseFloat(priorBS.other_payables) || 0);
-    if (priorBS.tax_payable) newOB.tax_payable = -(parseFloat(priorBS.tax_payable) || 0);
-    
-    // Equity - stored as negative (credit) balances
-    if (priorBS.share_capital) newOB.share_capital = -(parseFloat(priorBS.share_capital) || 0);
-    if (priorBS.retained_profits) newOB.retained_profits = -(parseFloat(priorBS.retained_profits) || 0);
-    if (priorBS.reserves) newOB.reserves = -(parseFloat(priorBS.reserves) || 0);
-    
-    setOb(newOB);
+    setOb(balances);
     setPriorFSApplied(true);
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Prior year (${priorFSYear}) balances applied to Opening Balances` }]);
   };
@@ -3511,6 +3212,7 @@ export default function App() {
     setAccountingStandard('MPERS');
     setCurrentYear(2024);
     setPriorFSYear(2023);
+    setPriorCashFlow(newPriorCashDraft());
     setPaidUpCapital(100000);
     setGrossBusinessIncome(357000);
     setSmeReview({ confirmed: true, incorporatedResident: true, groupCleared: true, foreignOwnership: 0, assessmentYear: 2024 });
@@ -3970,7 +3672,8 @@ export default function App() {
     
     // Find existing snapshots for the same period to detect changes
     const existingForPeriod = fsSnapshots
-      .filter(s => s.periodLabel === periodLabel && s.periodType === periodType)
+      .filter(s => s.periodLabel === periodLabel && s.periodType === periodType &&
+        snapshotMatchesWorkspace(s, { workspaceId, companyName, companyRegNo, currentYear: Number(currentYear), financialYearEnd }))
       .sort((a, b) => b.version - a.version); // Sort by version descending
     
     const existingVersions = existingForPeriod.map(s => s.version);
@@ -3994,6 +3697,7 @@ export default function App() {
       inputsHash: generateInputsHash(),
       snapshotRes: JSON.parse(JSON.stringify(res)),
       snapshotMeta: {
+        workspaceId,
         companyName,
         companyRegNo,
         companyType,
@@ -4028,6 +3732,10 @@ export default function App() {
   
   // Load snapshot into preview
   const loadSnapshot = (snapshot) => {
+    if (!snapshotMatchesWorkspace(snapshot, { workspaceId, companyName, companyRegNo, currentYear: Number(currentYear), financialYearEnd })) {
+      alert('This snapshot belongs to another workspace or fiscal period. Open its original session to review it.');
+      return;
+    }
     if (confirm(`Load snapshot "${snapshot.periodLabel} v${snapshot.version}"?\n\nThis will show the snapshot's FS in the preview.`)) {
       setRes(snapshot.snapshotRes);
       setGeneratedFrom(null);
@@ -4073,6 +3781,45 @@ export default function App() {
     }
   };
 
+  const cashVoucherIsTransfer = tx => tx.transferDirection || tx.classification === 'CASH_TRANSFER';
+  const updateCashVoucher = (index, changes) =>
+    setCashTxs(prev => prev.map((tx, i) => i === index ? { ...tx, ...changes } : tx));
+  const voucherMatchFields = (tx, index) => {
+    const isUsedElsewhere = key => cashTxs.some((other, i) => i !== index && other.transferStatementKey === key);
+    const candidates = cashTransferCandidates(tx, txs, banks,
+      row => FSEngine.resolveClassification(row).type === 'cash_transfer');
+    const eligible = candidates.filter(row => !row.ambiguous);
+    const current = eligible.find(row => row.key === tx.transferStatementKey && !isUsedElsewhere(row.key));
+    return <div style={{ marginTop: 6, fontSize: 10, color: '#cbd5e1' }}>
+      {!tx.transferDirection && <label>Transfer direction <select aria-label={`Transfer direction ${tx.reference}`} style={inputStyle}
+        value="" onChange={e => updateCashVoucher(index, { transferDirection: e.target.value, transferStatementKey: '' })}>
+        <option value="">Confirm legacy direction</option>
+        <option value="bank_to_cash">Bank to petty cash</option>
+        <option value="cash_to_bank">Petty cash to bank</option>
+      </select></label>}
+      <label style={{ display: 'block', marginBottom: 4 }}>Transfer bank <select aria-label={`Transfer bank ${tx.reference}`} style={inputStyle}
+        value={tx.transferBankId || ''} onChange={e => updateCashVoucher(index, { transferBankId: e.target.value, transferStatementKey: '' })}>
+        <option value="">Choose exact bank account</option>
+        {banks.map(bank => <option key={bank.id} value={bank.id}>{bank.name}{bank.accNo ? ` (…${String(bank.accNo).slice(-4)})` : ''}</option>)}
+      </select></label>
+      <label style={{ display: 'block', marginBottom: 4 }}>Confirm bank statement row <select aria-label={`Confirm bank statement row ${tx.reference}`} style={{ ...inputStyle, maxWidth: '100%' }}
+        value={tx.transferStatementKey || ''} onChange={e => updateCashVoucher(index, { transferStatementKey: e.target.value })}>
+        <option value="">Not matched</option>
+        {tx.transferStatementKey && !eligible.some(row => row.key === tx.transferStatementKey) &&
+          <option value={tx.transferStatementKey} disabled>Previous match no longer valid</option>}
+        {eligible.map(row => <option key={row.key} value={row.key} disabled={isUsedElsewhere(row.key)}>
+          {row.tx.date} · {fmt(row.tx.amount)} · {row.tx.reference || 'no reference'} · {row.tx.description}
+        </option>)}
+      </select></label>
+      <div style={{ color: current ? '#34d399' : '#fbbf24' }}>
+        {current ? 'Matched; one journal will post.' :
+          candidates.length > eligible.length ? 'Identical bank rows cannot be uniquely matched; review the source statement.' :
+          !eligible.length && tx.transferBankId ? 'No exact bank/date/amount/direction match. Import the bank row and classify it as Cash Transfer if appropriate.' :
+          'Not posted until one exact bank statement row is confirmed.'}
+      </div>
+    </div>;
+  };
+
   // Preview suggested JE for cash voucher (before adding)
   const suggestJEForCashVoucher = () => {
     if (!cvForm.amount) return null;
@@ -4087,7 +3834,7 @@ export default function App() {
     
     // Determine accounts
     const CASH_ACC = 'Cash on Hand';
-    const BANK_ACC = 'Bank';
+    const BANK_ACC = banks.find(bank => String(bank.id) === String(cvForm.transferBankId))?.name || 'Selected bank (pending match)';
     let drAcc = '', crAcc = '';
     
     if (cvForm.type === 'bank_to_cash') {
@@ -4139,7 +3886,9 @@ export default function App() {
       classification: cvForm.classification || (cvForm.type.includes('bank') ? 'CASH_TRANSFER' : ''),
       source: 'Cash',
       cashLedger: 'PETTY_CASH',
-      transferDirection: cvForm.type.includes('bank') ? cvForm.type : null
+      transferDirection: cvForm.type.includes('bank') ? cvForm.type : null,
+      transferBankId: cvForm.type.includes('bank') ? (cvForm.transferBankId || '') : '',
+      transferStatementKey: '',
     };
     
     setCashTxs(prev => [...prev, newTx]);
@@ -4149,21 +3898,22 @@ export default function App() {
       reference: `CV-${String(cashTxs.length + 2).padStart(3, '0')}`,
       amount: '',
       type: 'out',
-      classification: ''
+      classification: '',
+      transferBankId: ''
     });
   };
 
   const reportInputKey = React.useMemo(() => JSON.stringify([
-    txs, cashTxs, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
+    txs, cashTxs, banks, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
     tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger,
-    shortTermBorrowings, longTermBorrowings, caScheduleItems, caRatesConfig, effectiveTaxYear,
+    shortTermBorrowings, longTermBorrowings, caScheduleItems,
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
-    companyType, companyName, companyRegNo, accountingStandard, priorFSYear, taxSettings, smeQualified, enterpriseTaxProfile
-  ]), [txs, cashTxs, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
+    companyType, companyName, companyRegNo, accountingStandard, priorFSYear, priorCashFlow, taxSettings, smeQualified, enterpriseTaxProfile
+  ]), [txs, cashTxs, banks, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
     tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger,
-    shortTermBorrowings, longTermBorrowings, caScheduleItems, caRatesConfig, effectiveTaxYear,
+    shortTermBorrowings, longTermBorrowings, caScheduleItems,
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
-    companyType, companyName, companyRegNo, accountingStandard, priorFSYear, taxSettings, smeQualified, enterpriseTaxProfile]);
+    companyType, companyName, companyRegNo, accountingStandard, priorFSYear, priorCashFlow, taxSettings, smeQualified, enterpriseTaxProfile]);
   const [generatedFrom, setGeneratedFrom] = useState(null);
   const reportsCurrent = !!res && generatedFrom === reportInputKey;
   const hasLedgerInput = !!(txs.length || cashTxs.length || manualJournals.length ||
@@ -4174,6 +3924,8 @@ export default function App() {
   }, [reportsCurrent]);
 
   const run = () => {
+    if (busy || sessionLoadLock.current) return;
+    const epoch = workspaceEpoch.current;
     const period = bankReportingPeriod;
     const allTxs = [...txs, ...cashTxs];
     if (!period) {
@@ -4191,9 +3943,11 @@ export default function App() {
     }
     setBusy(true);
     setTimeout(() => {
+      if (epoch !== workspaceEpoch.current) return;
       const priorISData = {
         revenue: parseFloat(priorIS.revenue) || 0, cost_of_sales: parseFloat(priorIS.cost_of_sales) || 0,
-        admin_expenses: parseFloat(priorIS.admin_expenses) || 0, other_income: parseFloat(priorIS.other_income) || 0,
+        admin_expenses: (Number(priorIS.admin_expenses) || 0) - (Number(priorIS.depreciation) || 0),
+        depreciation: Number(priorIS.depreciation) || 0, other_income: Number(priorIS.other_income) || 0,
         other_expenses: priorCalc.oe || 0,
         finance_costs: parseFloat(priorIS.finance_costs) || 0, tax: parseFloat(priorIS.tax) || 0,
       };
@@ -4217,6 +3971,8 @@ export default function App() {
         trade_payables: parseFloat(priorBS.trade_payables) || 0,
         other_payables: parseFloat(priorBS.other_payables) || 0,
         tax_payable: parseFloat(priorBS.tax_payable) || 0,
+        tax_prepaid: Number(priorBS.tax_prepaid) || 0,
+        gst_sst: Number(priorBS.gst_sst) || 0,
         // Equity
         share_capital: parseFloat(priorBS.share_capital) || 0,
         retained_profits: parseFloat(priorBS.retained_profits) || 0,
@@ -4240,12 +3996,15 @@ export default function App() {
       }
       const fsResult = FSEngine.process(allTxs, ob, priorISData, priorBSData,
         (profit, dep, oi) => calculateTaxDetailed(profit, dep, oi).recognizedTaxExpense, {
-          period, sole: companyType === 'ENTERPRISE', controls,
+          period, sole: companyType === 'ENTERPRISE', controls, banks,
           depreciation: subledgerTotals.ppe.currentDep,
           inventoryCount: inventoryLedger.length ? subledgerTotals.inventory : null,
           receivables: tradeReceivables, payables: tradePayables, journals: manualJournals,
           invoiceAccounts, journalAccounts: new Set(Object.keys(journalAccounts))
         });
+      fsResult.controlChecks = controls;
+      const unmapped = fsResult.tb.filter(row => (row.op || row.dr || row.cr) && !chartCodeFor(row.acc));
+      if (unmapped.length) fsResult.postingIssues.push(`Review unsupported ledger accounts: ${unmapped.map(row=>row.acc).join(', ')}.`);
       if (ppeRegister.some(row => Number(row.cost) > 0 && validatePpeAsset(row).length)) {
         fsResult.postingIssues.push('Review missing or invalid dates on the PPE register.');
       }
@@ -4285,1045 +4044,36 @@ export default function App() {
     }, 400);
   };
   
-  // Generate full MASB-compliant Financial Statements
+  // Shared statutory working-draft model. This is not a statement of framework
+  // compliance or a filing artefact: these wrappers differ only in serialization.
+  const getStatutoryDraft = (lang) => {
+    if (!reportsCurrent) {
+      alert('Regenerate financial statements before exporting a draft.');
+      return null;
+    }
+    const priorCashVerified = priorFinancialEvidence(priorBSItems.filter(row => row.id === 'CASH_BANK'));
+    const cashCheck = verifyPriorCashFlow(priorCashFlow, priorFSYear, priorCashVerified ? res.bs.py_cash : null);
+    if (cashCheck.status === 'invalid') {
+      alert(cashCheck.reason);
+      return null;
+    }
+    return buildStatutoryDraft({
+      result: res, period: bankReportingPeriod, priorYear: priorFSYear,
+      priorIncome: priorFinancialEvidence(priorISItems),
+      priorBalance: priorFinancialEvidence(priorBSItems),
+      priorCashVerified, priorCashFlow,
+      companyName, companyRegNo, companyType, standard: config?.standard, lang,
+    });
+  };
   const generateFullFS = (lang = 'EN') => {
-    if (!res) {
-      alert('Please generate financial statements first before exporting.');
-      return null;
-    }
-    
-    try {
-      const coName = companyName || 'Company Name';
-      const coReg = companyRegNo || '____________';
-      const stdName = config?.fullStandard || 'Malaysian Private Entities Reporting Standard';
-      const stdShort = config?.standard || 'MPERS';
-      const taxInfo = config?.taxInfo || '24%';
-      const coType = config?.name || 'Private Limited Company';
-      
-      // Labels based on language
-      const isEN = lang === 'EN';
-      const L = {
-        title: isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN',
-        forYear: isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR',
-        asAt: isEN ? 'AS AT' : 'PADA',
-        regNo: isEN ? 'Registration No.' : 'No. Pendaftaran',
-        contents: isEN ? 'CONTENTS' : 'KANDUNGAN',
-        sofp: isEN ? 'STATEMENT OF FINANCIAL POSITION' : 'PENYATA KEDUDUKAN KEWANGAN',
-        sopl: isEN ? 'STATEMENT OF PROFIT OR LOSS AND OTHER COMPREHENSIVE INCOME' : 'PENYATA UNTUNG RUGI DAN PENDAPATAN KOMPREHENSIF LAIN',
-        soce: isEN ? 'STATEMENT OF CHANGES IN EQUITY' : 'PENYATA PERUBAHAN EKUITI',
-        socf: isEN ? 'STATEMENT OF CASH FLOWS' : 'PENYATA ALIRAN TUNAI',
-        notes: isEN ? 'NOTES TO THE FINANCIAL STATEMENTS' : 'NOTA-NOTA KEPADA PENYATA KEWANGAN',
-        statementByDirectors: isEN ? 'STATEMENT BY DIRECTORS' : 'PENYATA PENGARAH',
-        statutoryDeclaration: isEN ? 'STATUTORY DECLARATION' : 'AKUAN BERKANUN',
-        revenue: isEN ? 'Revenue' : 'Hasil',
-        costOfSales: isEN ? 'Cost of sales' : 'Kos jualan',
-        grossProfit: isEN ? 'Gross profit' : 'Untung kasar',
-        otherIncome: isEN ? 'Other income' : 'Pendapatan lain',
-        adminExp: isEN ? 'Administrative expenses' : 'Perbelanjaan pentadbiran',
-        finCosts: isEN ? 'Finance costs' : 'Kos kewangan',
-        pbt: isEN ? 'Profit before taxation' : 'Untung sebelum cukai',
-        tax: isEN ? 'Taxation' : 'Cukai',
-        profitYear: isEN ? 'Profit for the financial year' : 'Untung bagi tahun kewangan',
-        oci: isEN ? 'Other comprehensive income' : 'Pendapatan komprehensif lain',
-        totalCI: isEN ? 'Total comprehensive income for the year' : 'Jumlah pendapatan komprehensif bagi tahun',
-        assets: isEN ? 'ASSETS' : 'ASET',
-        nca: isEN ? 'Non-Current Assets' : 'Aset Bukan Semasa',
-        ppe: isEN ? 'Property, plant and equipment' : 'Hartanah, loji dan peralatan',
-        ca: isEN ? 'Current Assets' : 'Aset Semasa',
-        inventories: isEN ? 'Inventories' : 'Inventori',
-        tradeRec: isEN ? 'Trade and other receivables' : 'Penghutang perdagangan dan lain-lain',
-        cashBank: isEN ? 'Cash and bank balances' : 'Tunai dan baki bank',
-        totalAssets: isEN ? 'TOTAL ASSETS' : 'JUMLAH ASET',
-        equityLiab: isEN ? 'EQUITY AND LIABILITIES' : 'EKUITI DAN LIABILITI',
-        equity: isEN ? 'Equity' : 'Ekuiti',
-        shareCap: isEN ? 'Share capital' : 'Modal saham',
-        retained: isEN ? 'Retained earnings' : 'Pendapatan tertahan',
-        totalEquity: isEN ? 'Total Equity' : 'Jumlah Ekuiti',
-        liabilities: isEN ? 'Liabilities' : 'Liabiliti',
-        cl: isEN ? 'Current Liabilities' : 'Liabiliti Semasa',
-        tradePay: isEN ? 'Trade and other payables' : 'Pemiutang perdagangan dan lain-lain',
-        borrowings: isEN ? 'Borrowings' : 'Pinjaman',
-        totalLiab: isEN ? 'Total Liabilities' : 'Jumlah Liabiliti',
-        totalEL: isEN ? 'TOTAL EQUITY AND LIABILITIES' : 'JUMLAH EKUITI DAN LIABILITI',
-        note: isEN ? 'Note' : 'Nota',
-        rm: 'RM',
-        balanceAt: isEN ? 'Balance at' : 'Baki pada',
-        total: isEN ? 'Total' : 'Jumlah',
-        notesIntegral: isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.',
-        incMalaysia: isEN ? 'Incorporation to be verified' : 'Pemerbadanan untuk disahkan',
-        page: isEN ? 'Page' : 'Muka Surat',
-      };
-      
-      const fmtNum = (n) => {
-        if (n === undefined || n === null) return '-';
-        return Number(n).toLocaleString('en-MY', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-      };
-      
-      const fmtBracket = (n) => {
-        if (n === undefined || n === null) return '-';
-        return n < 0 ? '(' + fmtNum(Math.abs(n)) + ')' : fmtNum(n);
-      };
-      
-      // Build PPE rows if any
-      let ppeRows = '';
-      if (ppeRegister && ppeRegister.length > 0) {
-        ppeRegister.forEach(item => {
-          const dep = calculatePPEDepreciation(item);
-          ppeRows += '<tr><td>' + (item.description || '-') + '</td>';
-          ppeRows += '<td class="right">' + fmtNum(item.cost) + '</td>';
-          ppeRows += '<td class="right">' + fmtNum(dep.accDepCF) + '</td>';
-          ppeRows += '<td class="right">' + fmtNum(dep.nbv) + '</td></tr>';
-        });
-      }
-      
-      const html = '<!DOCTYPE html>' +
-'<html lang="' + (isEN ? 'en' : 'ms') + '">' +
-'<head>' +
-'<meta charset="UTF-8">' +
-'<meta name="viewport" content="width=device-width, initial-scale=1.0">' +
-'<title>' + coName + ' - ' + L.title + ' ' + currentYear + '</title>' +
-'<style>' +
-'@page { size: A4; margin: 2cm; }' +
-'@media print { .page { page-break-after: always; } .page:last-child { page-break-after: avoid; } }' +
-'* { box-sizing: border-box; }' +
-'body { font-family: "Times New Roman", Times, serif; font-size: 11pt; line-height: 1.5; color: #000; max-width: 210mm; margin: 0 auto; padding: 20px; }' +
-'.page { page-break-after: always; page-break-inside: avoid; padding-bottom: 20px; margin-bottom: 20px; }' +
-'.page:last-child { page-break-after: avoid; }' +
-'.header { text-align: center; margin-bottom: 25px; page-break-after: avoid; }' +
-'.header h1 { font-size: 14pt; font-weight: bold; margin: 0 0 5px 0; text-transform: uppercase; }' +
-'.header h2 { font-size: 12pt; font-weight: bold; margin: 0 0 5px 0; text-transform: uppercase; }' +
-'.header p { font-size: 11pt; margin: 3px 0; }' +
-'.section-title { font-size: 11pt; font-weight: bold; text-transform: uppercase; margin: 20px 0 10px 0; page-break-after: avoid; }' +
-'.subsection { font-size: 11pt; font-weight: bold; margin: 15px 0 8px 0; page-break-after: avoid; }' +
-'table { width: 100%; border-collapse: collapse; margin: 10px 0; page-break-inside: avoid; }' +
-'table.fs th, table.fs td { padding: 4px 8px; text-align: left; vertical-align: top; font-size: 10pt; }' +
-'.right { text-align: right; }' +
-'.center { text-align: center; }' +
-'.bold { font-weight: bold; }' +
-'.indent { padding-left: 15px; }' +
-'.indent2 { padding-left: 30px; }' +
-'.total td { border-top: 1px solid #000; font-weight: bold; }' +
-'.double td { border-top: 2px solid #000; font-weight: bold; }' +
-'.subtotal td { border-top: 1px solid #000; }' +
-'.underline { border-bottom: 1px solid #000; }' +
-'.note-text { font-size: 10pt; margin: 8px 0; text-align: justify; line-height: 1.6; }' +
-'.note-table th, .note-table td { border: 1px solid #000; padding: 4px 6px; font-size: 9pt; }' +
-'.note-table th { background: #f5f5f5; font-weight: bold; }' +
-'.toc-item { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px dotted #ccc; }' +
-'.company-header { text-align: right; font-size: 9pt; margin-bottom: 10px; color: #666; }' +
-'.keep-together { page-break-inside: avoid; }' +
-'</style>' +
-'</head>' +
-'<body>' +
-
-// Cover Page
-'<div class="page" style="display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center;">' +
-'<div style="margin-bottom: 80px;">' +
-'<h1 style="font-size: 22pt; margin-bottom: 15px; letter-spacing: 1px;">' + coName.toUpperCase() + '</h1>' +
-'<p style="font-size: 11pt;">(' + L.regNo + ': ' + coReg + ')</p>' +
-'<p style="font-size: 10pt; margin-top: 3px;">(' + L.incMalaysia + ')</p>' +
-'</div>' +
-'<div style="margin-bottom: 80px;">' +
-'<h2 style="font-size: 18pt; font-weight: bold; letter-spacing: 2px;">' + L.title + '</h2>' +
-'<p style="font-size: 12pt; margin-top: 25px;">' + L.forYear + '</p>' +
-'<p style="font-size: 14pt; font-weight: bold; margin-top: 5px;">' + fyeDisplay.toUpperCase() + '</p>' +
-'</div>' +
-'<div style="margin-top: 60px;">' +
-'<p style="font-size: 10pt; font-style: italic;">' + stdName + '</p>' +
-'</div>' +
-'</div>' +
-
-// Contents Page
-'<div class="page">' +
-'<div class="header"><h1>' + coName.toUpperCase() + '</h1></div>' +
-'<h2 style="text-align:center; margin-bottom:30px;">' + L.contents + '</h2>' +
-'<div style="max-width:400px; margin:0 auto;">' +
-'<div class="toc-item"><span>' + L.sofp + '</span><span>3</span></div>' +
-'<div class="toc-item"><span>' + L.sopl + '</span><span>4</span></div>' +
-'<div class="toc-item"><span>' + L.soce + '</span><span>5</span></div>' +
-'<div class="toc-item"><span>' + L.socf + '</span><span>6</span></div>' +
-'<div class="toc-item"><span>' + L.notes + '</span><span>7 - 11</span></div>' +
-'</div>' +
-'</div>' +
-
-// Statement of Financial Position
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header">' +
-'<h2>' + L.sofp + '</h2>' +
-'<p>' + L.asAt + ' ' + fyeDisplay.toUpperCase() + '</p>' +
-'</div>' +
-'<table class="fs">' +
-'<thead><tr><th style="width:50%"></th><th class="center" style="width:8%">' + L.note + '</th><th class="right" style="width:21%">' + currentYear + '<br>' + L.rm + '</th><th class="right" style="width:21%">' + priorFSYear + '<br>' + L.rm + '</th></tr></thead>' +
-'<tbody>' +
-'<tr><td class="bold">' + L.assets + '</td><td></td><td></td><td></td></tr>' +
-'<tr><td class="bold indent">' + L.nca + '</td><td></td><td></td><td></td></tr>' +
-'<tr><td class="indent2">' + L.ppe + '</td><td class="center">3</td><td class="right">' + fmtNum(res.bs.ppe) + '</td><td class="right">' + fmtNum(res.bs.py_ppe) + '</td></tr>' +
-'<tr class="subtotal"><td></td><td></td><td class="right">' + fmtNum(res.bs.totNCA) + '</td><td class="right">' + fmtNum(res.bs.py_totNCA) + '</td></tr>' +
-'<tr><td class="bold indent">' + L.ca + '</td><td></td><td></td><td></td></tr>' +
-'<tr><td class="indent2">' + L.inventories + '</td><td class="center">4</td><td class="right">' + fmtNum(res.bs.inv) + '</td><td class="right">' + fmtNum(res.bs.py_inv) + '</td></tr>' +
-'<tr><td class="indent2">' + L.tradeRec + '</td><td class="center">5</td><td class="right">' + fmtNum(res.bs.tr) + '</td><td class="right">' + fmtNum(res.bs.py_tr) + '</td></tr>' +
-'<tr><td class="indent2">' + L.cashBank + '</td><td class="center">6</td><td class="right">' + fmtNum(res.bs.cash) + '</td><td class="right">' + fmtNum(res.bs.py_cash) + '</td></tr>' +
-'<tr class="subtotal"><td></td><td></td><td class="right">' + fmtNum(res.bs.totCA) + '</td><td class="right">' + fmtNum(res.bs.py_totCA) + '</td></tr>' +
-'<tr class="double"><td class="bold">' + L.totalAssets + '</td><td></td><td class="right">' + fmtNum(res.bs.totA) + '</td><td class="right">' + fmtNum(res.bs.py_totA) + '</td></tr>' +
-'<tr><td colspan="4" style="height:15px"></td></tr>' +
-'<tr><td class="bold">' + L.equityLiab + '</td><td></td><td></td><td></td></tr>' +
-'<tr><td class="bold indent">' + L.equity + '</td><td></td><td></td><td></td></tr>' +
-'<tr><td class="indent2">' + L.shareCap + '</td><td class="center">7</td><td class="right">' + fmtNum(res.bs.cap) + '</td><td class="right">' + fmtNum(res.bs.py_cap) + '</td></tr>' +
-'<tr><td class="indent2">' + L.retained + '</td><td></td><td class="right">' + fmtNum(res.bs.ret + res.bs.cyp) + '</td><td class="right">' + fmtNum(res.bs.py_ret) + '</td></tr>' +
-'<tr class="subtotal"><td class="bold indent">' + L.totalEquity + '</td><td></td><td class="right">' + fmtNum(res.bs.totE) + '</td><td class="right">' + fmtNum(res.bs.py_totE) + '</td></tr>' +
-'<tr><td class="bold indent">' + L.cl + '</td><td></td><td></td><td></td></tr>' +
-'<tr><td class="indent2">' + L.tradePay + '</td><td class="center">8</td><td class="right">' + fmtNum(res.bs.tp) + '</td><td class="right">' + fmtNum(res.bs.py_tp) + '</td></tr>' +
-'<tr><td class="indent2">' + L.borrowings + '</td><td class="center">9</td><td class="right">' + fmtNum(res.bs.borr) + '</td><td class="right">' + fmtNum(res.bs.py_borr) + '</td></tr>' +
-'<tr class="subtotal"><td class="bold indent">' + L.totalLiab + '</td><td></td><td class="right">' + fmtNum(res.bs.totL) + '</td><td class="right">' + fmtNum(res.bs.py_totL) + '</td></tr>' +
-'<tr class="double"><td class="bold">' + L.totalEL + '</td><td></td><td class="right">' + fmtNum(res.bs.totE + res.bs.totL) + '</td><td class="right">' + fmtNum((res.bs.py_totE || 0) + (res.bs.py_totL || 0)) + '</td></tr>' +
-'</tbody></table>' +
-'<p style="font-size:9pt; margin-top:20px; font-style:italic">' + L.notesIntegral + '</p>' +
-'</div>' +
-
-// Statement of Profit or Loss
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header">' +
-'<h2>' + L.sopl + '</h2>' +
-'<p>' + L.forYear + ' ' + fyeDisplay.toUpperCase() + '</p>' +
-'</div>' +
-'<table class="fs">' +
-'<thead><tr><th style="width:50%"></th><th class="center" style="width:8%">' + L.note + '</th><th class="right" style="width:21%">' + currentYear + '<br>' + L.rm + '</th><th class="right" style="width:21%">' + priorFSYear + '<br>' + L.rm + '</th></tr></thead>' +
-'<tbody>' +
-'<tr><td>' + L.revenue + '</td><td class="center">10</td><td class="right">' + fmtNum(res.is.rev) + '</td><td class="right">' + fmtNum(res.is.py_rev) + '</td></tr>' +
-'<tr><td>' + L.costOfSales + '</td><td></td><td class="right">' + fmtBracket(-res.is.cos) + '</td><td class="right">' + fmtBracket(-(res.is.py_cos || 0)) + '</td></tr>' +
-'<tr class="subtotal"><td class="bold">' + L.grossProfit + '</td><td></td><td class="right">' + fmtNum(res.is.gp) + '</td><td class="right">' + fmtNum(res.is.py_gp) + '</td></tr>' +
-'<tr><td>' + L.otherIncome + '</td><td></td><td class="right">' + fmtNum(res.is.oi) + '</td><td class="right">' + fmtNum(res.is.py_oi) + '</td></tr>' +
-'<tr><td>' + L.adminExp + '</td><td class="center">11</td><td class="right">' + fmtBracket(-res.is.adm) + '</td><td class="right">' + fmtBracket(-(res.is.py_adm || 0)) + '</td></tr>' +
-'<tr><td>' + L.finCosts + '</td><td class="center">12</td><td class="right">' + fmtBracket(-res.is.fin) + '</td><td class="right">' + fmtBracket(-(res.is.py_fin || 0)) + '</td></tr>' +
-'<tr class="subtotal"><td class="bold">' + L.pbt + '</td><td></td><td class="right">' + fmtNum(res.is.pbt) + '</td><td class="right">' + fmtNum(res.is.py_pbt) + '</td></tr>' +
-'<tr><td>' + L.tax + '</td><td class="center">13</td><td class="right">' + fmtBracket(-res.is.tax) + '</td><td class="right">' + fmtBracket(-(res.is.py_tax || 0)) + '</td></tr>' +
-'<tr class="subtotal"><td class="bold">' + L.profitYear + '</td><td></td><td class="right">' + fmtNum(res.is.np) + '</td><td class="right">' + fmtNum(res.is.py_np) + '</td></tr>' +
-'<tr><td>' + L.oci + '</td><td></td><td class="right">-</td><td class="right">-</td></tr>' +
-'<tr class="double"><td class="bold">' + L.totalCI + '</td><td></td><td class="right">' + fmtNum(res.is.np) + '</td><td class="right">' + fmtNum(res.is.py_np) + '</td></tr>' +
-'</tbody></table>' +
-'<p style="font-size:9pt; margin-top:20px; font-style:italic">' + L.notesIntegral + '</p>' +
-'</div>' +
-
-// Statement of Changes in Equity
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header">' +
-'<h2>' + L.soce + '</h2>' +
-'<p>' + L.forYear + ' ' + fyeDisplay.toUpperCase() + '</p>' +
-'</div>' +
-'<table class="fs">' +
-'<thead><tr><th style="width:40%"></th><th class="right" style="width:20%">' + L.shareCap + '<br>' + L.rm + '</th><th class="right" style="width:20%">' + L.retained + '<br>' + L.rm + '</th><th class="right" style="width:20%">' + L.total + '<br>' + L.rm + '</th></tr></thead>' +
-'<tbody>' +
-'<tr><td>' + L.balanceAt + ' 1.1.' + priorFSYear + '</td><td class="right">' + fmtNum(res.bs.py_cap) + '</td><td class="right">' + fmtNum((res.bs.py_ret || 0) - (res.is.py_np || 0)) + '</td><td class="right">' + fmtNum((res.bs.py_totE || 0) - (res.is.py_np || 0)) + '</td></tr>' +
-'<tr><td class="indent">' + L.profitYear + '</td><td class="right">-</td><td class="right">' + fmtNum(res.is.py_np) + '</td><td class="right">' + fmtNum(res.is.py_np) + '</td></tr>' +
-'<tr><td class="indent">' + L.totalCI + '</td><td class="right">-</td><td class="right">' + fmtNum(res.is.py_np) + '</td><td class="right">' + fmtNum(res.is.py_np) + '</td></tr>' +
-'<tr class="subtotal"><td class="bold">' + L.balanceAt + ' 31.12.' + priorFSYear + '</td><td class="right">' + fmtNum(res.bs.py_cap) + '</td><td class="right">' + fmtNum(res.bs.py_ret) + '</td><td class="right">' + fmtNum(res.bs.py_totE) + '</td></tr>' +
-'<tr><td class="indent">' + L.profitYear + '</td><td class="right">-</td><td class="right">' + fmtNum(res.is.np) + '</td><td class="right">' + fmtNum(res.is.np) + '</td></tr>' +
-'<tr><td class="indent">' + L.totalCI + '</td><td class="right">-</td><td class="right">' + fmtNum(res.is.np) + '</td><td class="right">' + fmtNum(res.is.np) + '</td></tr>' +
-'<tr class="double"><td class="bold">' + L.balanceAt + ' 31.12.' + currentYear + '</td><td class="right">' + fmtNum(res.bs.cap) + '</td><td class="right">' + fmtNum(res.bs.ret + res.bs.cyp) + '</td><td class="right">' + fmtNum(res.bs.totE) + '</td></tr>' +
-'</tbody></table>' +
-'<p style="font-size:9pt; margin-top:20px; font-style:italic">' + L.notesIntegral + '</p>' +
-'</div>' +
-
-// Statement of Cash Flows
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header">' +
-'<h2>' + L.socf + '</h2>' +
-'<p>' + L.forYear + ' ' + fyeDisplay.toUpperCase() + '</p>' +
-'</div>' +
-'<table class="fs">' +
-'<thead><tr><th style="width:70%"></th><th class="right" style="width:15%">' + currentYear + '<br>' + L.rm + '</th><th class="right" style="width:15%">' + priorFSYear + '<br>' + L.rm + '</th></tr></thead>' +
-'<tbody>' +
-// Operating Activities
-'<tr><td class="bold">' + (isEN ? 'CASH FLOWS FROM OPERATING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI OPERASI') + '</td><td></td><td></td></tr>' +
-'<tr><td class="indent">' + (isEN ? 'Profit before taxation' : 'Untung sebelum cukai') + '</td><td class="right">' + fmtNum(res.cf.pbt) + '</td><td class="right">' + fmtNum(res.is.py_pbt || 0) + '</td></tr>' +
-'<tr><td class="indent">' + (isEN ? 'Adjustments for:' : 'Pelarasan untuk:') + '</td><td></td><td></td></tr>' +
-'<tr><td class="indent2">' + (isEN ? 'Depreciation' : 'Susut nilai') + '</td><td class="right">' + fmtNum(res.cf.adjustments.depreciation) + '</td><td class="right">-</td></tr>' +
-'<tr><td class="indent2">' + (isEN ? 'Interest expense' : 'Perbelanjaan faedah') + '</td><td class="right">' + fmtNum(res.cf.adjustments.interestExpense) + '</td><td class="right">-</td></tr>' +
-(res.cf.adjustments.interestIncome !== 0 ? '<tr><td class="indent2">' + (isEN ? 'Interest income' : 'Pendapatan faedah') + '</td><td class="right">' + fmtBracket(res.cf.adjustments.interestIncome) + '</td><td class="right">-</td></tr>' : '') +
-'<tr class="subtotal"><td class="indent">' + (isEN ? 'Operating profit before working capital changes' : 'Keuntungan operasi sebelum perubahan modal kerja') + '</td><td class="right">' + fmtNum(res.cf.pbt + res.cf.totalAdjustments) + '</td><td class="right">-</td></tr>' +
-'<tr><td class="indent">' + (isEN ? 'Changes in working capital:' : 'Perubahan dalam modal kerja:') + '</td><td></td><td></td></tr>' +
-(res.cf.workingCapitalChanges.inventory !== 0 ? '<tr><td class="indent2">' + (isEN ? '(Increase)/Decrease in inventories' : '(Pertambahan)/Pengurangan dalam inventori') + '</td><td class="right">' + fmtBracket(res.cf.workingCapitalChanges.inventory) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.workingCapitalChanges.tradeReceivables !== 0 ? '<tr><td class="indent2">' + (isEN ? '(Increase)/Decrease in trade receivables' : '(Pertambahan)/Pengurangan dalam penghutang perdagangan') + '</td><td class="right">' + fmtBracket(res.cf.workingCapitalChanges.tradeReceivables) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.workingCapitalChanges.otherReceivables !== 0 ? '<tr><td class="indent2">' + (isEN ? '(Increase)/Decrease in other receivables' : '(Pertambahan)/Pengurangan dalam penghutang lain') + '</td><td class="right">' + fmtBracket(res.cf.workingCapitalChanges.otherReceivables) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.workingCapitalChanges.tradePayables !== 0 ? '<tr><td class="indent2">' + (isEN ? 'Increase/(Decrease) in trade payables' : 'Pertambahan/(Pengurangan) dalam pemiutang perdagangan') + '</td><td class="right">' + fmtBracket(res.cf.workingCapitalChanges.tradePayables) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.workingCapitalChanges.otherPayables !== 0 ? '<tr><td class="indent2">' + (isEN ? 'Increase/(Decrease) in other payables' : 'Pertambahan/(Pengurangan) dalam pemiutang lain') + '</td><td class="right">' + fmtBracket(res.cf.workingCapitalChanges.otherPayables) + '</td><td class="right">-</td></tr>' : '') +
-'<tr class="subtotal"><td class="indent bold">' + (isEN ? 'Cash generated from operations' : 'Tunai dijana daripada operasi') + '</td><td class="right">' + fmtNum(res.cf.cashFromOperations) + '</td><td class="right">-</td></tr>' +
-(res.cf.taxPaid !== 0 ? '<tr><td class="indent2">' + (isEN ? 'Tax paid' : 'Cukai dibayar') + '</td><td class="right">' + fmtBracket(res.cf.taxPaid) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.interestPaid !== 0 ? '<tr><td class="indent2">' + (isEN ? 'Interest paid' : 'Faedah dibayar') + '</td><td class="right">' + fmtBracket(res.cf.interestPaid) + '</td><td class="right">-</td></tr>' : '') +
-'<tr class="subtotal"><td class="bold">' + (isEN ? 'Net cash from operating activities' : 'Tunai bersih daripada aktiviti operasi') + '</td><td class="right bold">' + fmtNum(res.cf.netOperating) + '</td><td class="right">-</td></tr>' +
-'<tr><td colspan="3" style="height:10px"></td></tr>' +
-// Investing Activities
-'<tr><td class="bold">' + (isEN ? 'CASH FLOWS FROM INVESTING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI PELABURAN') + '</td><td></td><td></td></tr>' +
-(res.cf.ppePurchases !== 0 ? '<tr><td class="indent">' + (isEN ? 'Purchase of property, plant and equipment' : 'Pembelian hartanah, loji dan peralatan') + '</td><td class="right">' + fmtBracket(res.cf.ppePurchases) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.ppeDisposals !== 0 ? '<tr><td class="indent">' + (isEN ? 'Proceeds from disposal of PPE' : 'Hasil daripada pelupusan PPE') + '</td><td class="right">' + fmtNum(res.cf.ppeDisposals) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.investmentPurchases !== 0 ? '<tr><td class="indent">' + (isEN ? 'Purchase of investments' : 'Pembelian pelaburan') + '</td><td class="right">' + fmtBracket(res.cf.investmentPurchases) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.investmentDisposals !== 0 ? '<tr><td class="indent">' + (isEN ? 'Proceeds from disposal of investments' : 'Hasil daripada pelupusan pelaburan') + '</td><td class="right">' + fmtNum(res.cf.investmentDisposals) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.interestReceived !== 0 ? '<tr><td class="indent">' + (isEN ? 'Interest received' : 'Faedah diterima') + '</td><td class="right">' + fmtNum(res.cf.interestReceived) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.netInvesting === 0 ? '<tr><td class="indent" style="font-style:italic;color:#666">' + (isEN ? 'No investing activities' : 'Tiada aktiviti pelaburan') + '</td><td class="right">-</td><td class="right">-</td></tr>' : '') +
-'<tr class="subtotal"><td class="bold">' + (isEN ? 'Net cash from investing activities' : 'Tunai bersih daripada aktiviti pelaburan') + '</td><td class="right bold">' + fmtBracket(res.cf.netInvesting) + '</td><td class="right">-</td></tr>' +
-'<tr><td colspan="3" style="height:10px"></td></tr>' +
-// Financing Activities
-'<tr><td class="bold">' + (isEN ? 'CASH FLOWS FROM FINANCING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI PEMBIAYAAN') + '</td><td></td><td></td></tr>' +
-(res.cf.loanProceeds !== 0 ? '<tr><td class="indent">' + (isEN ? 'Proceeds from borrowings' : 'Penerimaan daripada pinjaman') + '</td><td class="right">' + fmtNum(res.cf.loanProceeds) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.loanRepayments !== 0 ? '<tr><td class="indent">' + (isEN ? 'Repayment of borrowings' : 'Bayaran balik pinjaman') + '</td><td class="right">' + fmtBracket(res.cf.loanRepayments) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.capitalInjection !== 0 ? '<tr><td class="indent">' + (isEN ? 'Capital injection / Share issuance' : 'Suntikan modal / Terbitan saham') + '</td><td class="right">' + fmtNum(res.cf.capitalInjection) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.dividendsPaid !== 0 ? '<tr><td class="indent">' + (isEN ? 'Dividends paid' : 'Dividen dibayar') + '</td><td class="right">' + fmtBracket(res.cf.dividendsPaid) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.drawingsWithdrawals !== 0 ? '<tr><td class="indent">' + (isEN ? 'Drawings / Withdrawals' : 'Pengeluaran') + '</td><td class="right">' + fmtBracket(res.cf.drawingsWithdrawals) + '</td><td class="right">-</td></tr>' : '') +
-(res.cf.netFinancing === 0 ? '<tr><td class="indent" style="font-style:italic;color:#666">' + (isEN ? 'No financing activities' : 'Tiada aktiviti pembiayaan') + '</td><td class="right">-</td><td class="right">-</td></tr>' : '') +
-'<tr class="subtotal"><td class="bold">' + (isEN ? 'Net cash from financing activities' : 'Tunai bersih daripada aktiviti pembiayaan') + '</td><td class="right bold">' + fmtBracket(res.cf.netFinancing) + '</td><td class="right">-</td></tr>' +
-'<tr><td colspan="3" style="height:15px"></td></tr>' +
-// Summary
-'<tr class="subtotal"><td class="bold">' + (isEN ? 'Net increase/(decrease) in cash and cash equivalents' : 'Pertambahan/(Pengurangan) bersih dalam tunai dan setara tunai') + '</td><td class="right bold">' + fmtBracket(res.cf.netChangeInCash) + '</td><td class="right">-</td></tr>' +
-'<tr><td>' + (isEN ? 'Cash and cash equivalents at beginning of year' : 'Tunai dan setara tunai pada awal tahun') + '</td><td class="right">' + fmtNum(res.cf.openingCash) + '</td><td class="right">' + fmtNum(res.bs.py_cash || 0) + '</td></tr>' +
-'<tr class="double"><td class="bold">' + (isEN ? 'Cash and cash equivalents at end of year' : 'Tunai dan setara tunai pada akhir tahun') + '</td><td class="right bold">' + fmtNum(res.cf.closingCash) + '</td><td class="right">' + fmtNum(res.cf.openingCash) + '</td></tr>' +
-'</tbody></table>' +
-'<p style="font-size:9pt; margin-top:20px; font-style:italic">' + L.notesIntegral + '</p>' +
-'</div>' +
-
-// Notes to Financial Statements
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header"><h2>' + L.notes + '</h2></div>' +
-
-// Note 1 - Corporate Information
-'<div class="section-title">1. ' + (isEN ? 'GENERAL INFORMATION' : 'MAKLUMAT AM') + '</div>' +
-'<p class="note-text">' + (isEN ? 'Registration, domicile and principal activities: to be verified by the preparer.' : 'Pendaftaran, domisil dan aktiviti utama: untuk disahkan oleh penyedia.') + '</p>' +
-'<p class="note-text"><strong>' + draftReportLabel(isEN) + '</strong></p>' +
-
-// Note 2 - Basis of Preparation
-'<div class="section-title">2. ' + (isEN ? 'BASIS OF PREPARATION' : 'ASAS PENYEDIAAN') + '</div>' +
-'<p class="note-text"><strong>2.1 ' + (isEN ? 'Statement of compliance' : 'Penyata pematuhan') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'Selected reporting framework: ' + stdName + ' ("' + stdShort + '"). Compliance and disclosures have not been verified.' : 'Rangka kerja pelaporan dipilih: ' + stdName + ' ("' + stdShort + '"). Pematuhan dan pendedahan belum disahkan.') + '</p>' +
-'<p class="note-text"><strong>2.2 ' + (isEN ? 'Basis of measurement' : 'Asas pengukuran') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'The financial statements have been prepared on the historical cost basis.' : 'Penyata kewangan telah disediakan berdasarkan kos sejarah.') + '</p>' +
-'<p class="note-text"><strong>2.3 ' + (isEN ? 'Functional and presentation currency' : 'Mata wang fungsian dan pembentangan') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'The financial statements are presented in Ringgit Malaysia ("RM"), which is the Company\'s functional currency.' : 'Penyata kewangan ini dibentangkan dalam Ringgit Malaysia ("RM"), iaitu mata wang fungsian Syarikat.') + '</p>' +
-'</div>' +
-
-// Notes Page 2 - Significant Accounting Policies
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header"><h2>' + L.notes + ' (' + (isEN ? 'continued' : 'sambungan') + ')</h2></div>' +
-
-// Note 3 - Significant Accounting Policies
-'<div class="section-title">3. ' + (isEN ? 'SIGNIFICANT ACCOUNTING POLICIES' : 'DASAR PERAKAUNAN PENTING') + '</div>' +
-
-// 3.1 Property, Plant and Equipment Policy
-'<p class="note-text"><strong>3.1 ' + (isEN ? 'Property, plant and equipment' : 'Hartanah, loji dan peralatan') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'Property, plant and equipment are measured at cost less accumulated depreciation and any accumulated impairment losses.' : 'Hartanah, loji dan peralatan diukur pada kos ditolak susut nilai terkumpul dan kerugian rosot nilai terkumpul.') + '</p>' +
-'<p class="note-text">' + (isEN ? 'Depreciation is calculated using the straight-line method to allocate the cost of assets over their estimated useful lives. The annual depreciation rates used are as follows:' : 'Susut nilai dikira menggunakan kaedah garis lurus untuk memperuntukkan kos aset sepanjang anggaran hayat berguna. Kadar susut nilai tahunan yang digunakan adalah seperti berikut:') + '</p>' +
-'<table class="fs" style="margin:10px 0 10px 20px;width:90%"><tbody>' +
-(res.bs.ppe > 0 ? (
-// Only show categories that exist in the PPE register
-(ppeRegister && ppeRegister.length > 0 ? 
-  [...new Set(ppeRegister.map(p => p.category))].map(cat => {
-    const catInfo = PPE_CATEGORIES[cat] || PPE_CATEGORIES['OFFICE_EQUIPMENT'];
-    return '<tr><td style="width:60%">' + catInfo.label + '</td><td class="right">' + (catInfo.rate > 0 ? catInfo.rate + '%' : (isEN ? 'Not depreciated' : 'Tidak disusutnilaikan')) + '</td></tr>';
-  }).join('') :
-  // Default categories if no PPE register
-  '<tr><td style="width:60%">' + (isEN ? 'Buildings' : 'Bangunan') + '</td><td class="right">2%</td></tr>' +
-  '<tr><td>' + (isEN ? 'Renovation' : 'Pengubahsuaian') + '</td><td class="right">10%</td></tr>' +
-  '<tr><td>' + (isEN ? 'Plant and machinery' : 'Loji dan jentera') + '</td><td class="right">10%</td></tr>' +
-  '<tr><td>' + (isEN ? 'Motor vehicles' : 'Kenderaan bermotor') + '</td><td class="right">20%</td></tr>' +
-  '<tr><td>' + (isEN ? 'Office equipment' : 'Peralatan pejabat') + '</td><td class="right">10%</td></tr>' +
-  '<tr><td>' + (isEN ? 'Computer equipment' : 'Peralatan komputer') + '</td><td class="right">33.33%</td></tr>' +
-  '<tr><td>' + (isEN ? 'Furniture and fittings' : 'Perabot dan kelengkapan') + '</td><td class="right">10%</td></tr>'
-)
-) : '') +
-'</tbody></table>' +
-
-// 3.2 Inventories Policy
-'<p class="note-text"><strong>3.2 ' + (isEN ? 'Inventories' : 'Inventori') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'Inventories are measured at the lower of cost and net realisable value. Cost is determined using the first-in, first-out (FIFO) method.' : 'Inventori diukur pada kos atau nilai boleh realis bersih yang lebih rendah. Kos ditentukan menggunakan kaedah masuk-dahulu-keluar-dahulu (FIFO).') + '</p>' +
-
-// 3.3 Financial Instruments Policy
-'<p class="note-text"><strong>3.3 ' + (isEN ? 'Financial instruments' : 'Instrumen kewangan') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'Financial assets and liabilities are recognised when the Company becomes a party to the contractual provisions. Trade receivables and payables are initially measured at the transaction price and subsequently at amortised cost.' : 'Aset dan liabiliti kewangan diiktiraf apabila Syarikat menjadi pihak kepada peruntukan kontrak. Penghutang dan pemiutang perdagangan diukur pada mulanya pada harga transaksi dan seterusnya pada kos terlunas.') + '</p>' +
-
-// 3.4 Revenue Recognition Policy
-'<p class="note-text"><strong>3.4 ' + (isEN ? 'Revenue recognition' : 'Pengiktirafan hasil') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'Revenue is measured at the fair value of the consideration received or receivable. Revenue from sale of goods is recognised when the significant risks and rewards of ownership have been transferred to the buyer. Revenue from services is recognised when the services are rendered.' : 'Hasil diukur pada nilai saksama balasan yang diterima atau akan diterima. Hasil daripada jualan barangan diiktiraf apabila risiko dan ganjaran pemilikan yang ketara telah dipindahkan kepada pembeli. Hasil daripada perkhidmatan diiktiraf apabila perkhidmatan diberikan.') + '</p>' +
-'</div>' +
-
-// Notes Page 3 - PPE Details
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header"><h2>' + L.notes + ' (' + (isEN ? 'continued' : 'sambungan') + ')</h2></div>' +
-
-// Note 4 - Property, Plant and Equipment Details
-'<div class="section-title">4. ' + (isEN ? 'PROPERTY, PLANT AND EQUIPMENT' : 'HARTANAH, LOJI DAN PERALATAN') + '</div>' +
-(ppeRegister && ppeRegister.length > 0 ? (
-'<table class="note-table"><thead><tr><th style="width:35%">' + (isEN ? 'Description' : 'Keterangan') + '</th><th class="right" style="width:15%">' + (isEN ? 'Cost' : 'Kos') + '<br>RM</th><th class="right" style="width:20%">' + (isEN ? 'Accumulated Depreciation' : 'Susut Nilai Terkumpul') + '<br>RM</th><th class="right" style="width:15%">' + (isEN ? 'Net Book Value' : 'Nilai Buku Bersih') + '<br>RM</th><th class="right" style="width:15%">' + (isEN ? 'Rate' : 'Kadar') + '<br>%</th></tr></thead><tbody>' +
-ppeRegister.map(item => {
-  const categoryInfo = PPE_CATEGORIES[item.category] || PPE_CATEGORIES['OFFICE_EQUIPMENT'];
-  const cost = parseFloat(item.cost) || 0;
-  const accDepBF = parseFloat(item.accDepBF) || 0;
-  const currentDep = Math.min(cost * (categoryInfo.rate / 100), cost - accDepBF);
-  const accDepCF = accDepBF + currentDep;
-  const nbv = cost - accDepCF;
-  return '<tr><td>' + (item.description || '-') + '</td><td class="right">' + fmtNum(cost) + '</td><td class="right">' + fmtNum(accDepCF) + '</td><td class="right">' + fmtNum(nbv) + '</td><td class="right">' + categoryInfo.rate + '</td></tr>';
-}).join('') +
-'<tr style="font-weight:bold;border-top:2px solid #000"><td>' + (isEN ? 'Total' : 'Jumlah') + '</td><td class="right">' + fmtNum(subledgerTotals.ppe.cost) + '</td><td class="right">' + fmtNum(subledgerTotals.ppe.accDepCF) + '</td><td class="right">' + fmtNum(subledgerTotals.ppe.nbv) + '</td><td></td></tr>' +
-'</tbody></table>'
-) : (
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'At cost' : 'Pada kos') + '</td><td class="right">' + fmtNum((res.bs.ppe || 0) + (res.bs.accDep || 0)) + '</td></tr>' +
-'<tr><td>' + (isEN ? 'Less: Accumulated depreciation' : 'Tolak: Susut nilai terkumpul') + '</td><td class="right">(' + fmtNum(res.bs.accDep || 0) + ')</td></tr>' +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Net book value' : 'Nilai buku bersih') + '</td><td class="right bold">' + fmtNum(res.bs.ppe) + '</td></tr>' +
-'</tbody></table>'
-)) +
-'<p class="note-text" style="margin-top:10px">' + (isEN ? 'Depreciation charge for the year: RM ' + fmtNum(subledgerTotals.ppe.currentDep || res.is.details['DEPRECIATION'] || 0) : 'Caj susut nilai bagi tahun: RM ' + fmtNum(subledgerTotals.ppe.currentDep || res.is.details['DEPRECIATION'] || 0)) + '</p>' +
-
-// Note 5 - Inventories
-'<div class="section-title">5. ' + (isEN ? 'INVENTORIES' : 'INVENTORI') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Trading goods / Finished goods' : 'Barang dagangan / Barang siap') + '</td><td class="right">' + fmtNum(res.bs.inv) + '</td></tr>' +
-'</tbody></table>' +
-(res.bs.inv > 0 ? '<p class="note-text">' + (isEN ? 'Inventories are stated at the lower of cost and net realisable value.' : 'Inventori dinyatakan pada kos atau nilai boleh realis bersih yang lebih rendah.') + '</p>' : '') +
-
-// Note 6 - Trade and Other Receivables
-'<div class="section-title">6. ' + (isEN ? 'TRADE AND OTHER RECEIVABLES' : 'PENGHUTANG PERDAGANGAN DAN LAIN-LAIN') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Trade receivables' : 'Penghutang perdagangan') + '</td><td class="right">' + fmtNum(res.bs.tr) + '</td></tr>' +
-(res.bs.or > 0 ? '<tr><td>' + (isEN ? 'Other receivables' : 'Penghutang lain') + '</td><td class="right">' + fmtNum(res.bs.or) + '</td></tr>' : '') +
-(res.bs.prepaid > 0 ? '<tr><td>' + (isEN ? 'Prepayments' : 'Bayaran terdahulu') + '</td><td class="right">' + fmtNum(res.bs.prepaid) + '</td></tr>' : '') +
-(res.bs.deposits > 0 ? '<tr><td>' + (isEN ? 'Deposits' : 'Deposit') + '</td><td class="right">' + fmtNum(res.bs.deposits) + '</td></tr>' : '') +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Total' : 'Jumlah') + '</td><td class="right bold">' + fmtNum((res.bs.tr || 0) + (res.bs.or || 0) + (res.bs.prepaid || 0) + (res.bs.deposits || 0)) + '</td></tr>' +
-'</tbody></table>' +
-'</div>' +
-
-// Notes Page 4 - Cash, Share Capital, Payables
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header"><h2>' + L.notes + ' (' + (isEN ? 'continued' : 'sambungan') + ')</h2></div>' +
-
-// Note 7 - Cash and Bank Balances
-'<div class="section-title">7. ' + (isEN ? 'CASH AND BANK BALANCES' : 'TUNAI DAN BAKI BANK') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Cash in hand' : 'Tunai dalam tangan') + '</td><td class="right">' + fmtNum(res.bs.cashInHand || 0) + '</td></tr>' +
-'<tr><td>' + (isEN ? 'Cash at bank' : 'Tunai di bank') + '</td><td class="right">' + fmtNum(res.bs.cash - (res.bs.cashInHand || 0)) + '</td></tr>' +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Total' : 'Jumlah') + '</td><td class="right bold">' + fmtNum(res.bs.cash) + '</td></tr>' +
-'</tbody></table>' +
-
-// Note 8 - Share Capital
-'<div class="section-title">8. ' + (isEN ? 'SHARE CAPITAL' : 'MODAL SAHAM') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Issued and fully paid:' : 'Diterbitkan dan berbayar penuh:') + '</td><td></td></tr>' +
-'<tr><td class="indent">' + (isEN ? 'Ordinary shares' : 'Saham biasa') + '</td><td class="right">' + fmtNum(res.bs.cap) + '</td></tr>' +
-'</tbody></table>' +
-
-// Note 9 - Trade and Other Payables
-'<div class="section-title">9. ' + (isEN ? 'TRADE AND OTHER PAYABLES' : 'PEMIUTANG PERDAGANGAN DAN LAIN-LAIN') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Trade payables' : 'Pemiutang perdagangan') + '</td><td class="right">' + fmtNum(res.bs.tp) + '</td></tr>' +
-(res.bs.op > 0 ? '<tr><td>' + (isEN ? 'Other payables and accruals' : 'Pemiutang lain dan akruan') + '</td><td class="right">' + fmtNum(res.bs.op) + '</td></tr>' : '') +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Total' : 'Jumlah') + '</td><td class="right bold">' + fmtNum((res.bs.tp || 0) + (res.bs.op || 0)) + '</td></tr>' +
-'</tbody></table>' +
-
-// Note 10 - Borrowings (if any)
-(res.bs.borr > 0 ? 
-'<div class="section-title">10. ' + (isEN ? 'BORROWINGS' : 'PINJAMAN') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Bank loan - secured' : 'Pinjaman bank - bercagar') + '</td><td class="right">' + fmtNum(res.bs.borr) + '</td></tr>' +
-'</tbody></table>' +
-'<p class="note-text">' + (isEN ? 'The bank loan is secured by a charge over the Company\'s assets.' : 'Pinjaman bank dijamin oleh gadaian ke atas aset Syarikat.') + '</p>'
-: '') +
-'</div>' +
-
-// Notes Page 5 - Revenue, Expenses, Tax
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header"><h2>' + L.notes + ' (' + (isEN ? 'continued' : 'sambungan') + ')</h2></div>' +
-
-// Note 11 - Revenue
-'<div class="section-title">' + (res.bs.borr > 0 ? '11' : '10') + '. ' + (isEN ? 'REVENUE' : 'HASIL') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Sale of goods' : 'Jualan barangan') + '</td><td class="right">' + fmtNum(res.is.details['SALES'] || res.is.rev) + '</td></tr>' +
-(res.is.details['SERVICE_REVENUE'] > 0 ? '<tr><td>' + (isEN ? 'Rendering of services' : 'Pemberian perkhidmatan') + '</td><td class="right">' + fmtNum(res.is.details['SERVICE_REVENUE']) + '</td></tr>' : '') +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Total revenue' : 'Jumlah hasil') + '</td><td class="right bold">' + fmtNum(res.is.rev) + '</td></tr>' +
-'</tbody></table>' +
-
-// Note 12 - Cost of Sales
-'<div class="section-title">' + (res.bs.borr > 0 ? '12' : '11') + '. ' + (isEN ? 'COST OF SALES' : 'KOS JUALAN') + '</div>' +
-'<table class="fs"><tbody>' +
-(res.is.details['OPENING_STOCK'] > 0 ? '<tr><td style="width:60%">' + (isEN ? 'Opening inventory' : 'Inventori awal') + '</td><td class="right">' + fmtNum(res.is.details['OPENING_STOCK']) + '</td></tr>' : '') +
-'<tr><td style="width:60%">' + (isEN ? 'Purchases' : 'Belian') + '</td><td class="right">' + fmtNum(res.is.details['PURCHASE'] || res.is.cos) + '</td></tr>' +
-(res.is.details['DIRECT_COSTS'] > 0 ? '<tr><td>' + (isEN ? 'Direct costs' : 'Kos langsung') + '</td><td class="right">' + fmtNum(res.is.details['DIRECT_COSTS']) + '</td></tr>' : '') +
-(res.is.details['CLOSING_STOCK'] > 0 ? '<tr><td>' + (isEN ? 'Less: Closing inventory' : 'Tolak: Inventori akhir') + '</td><td class="right">(' + fmtNum(res.is.details['CLOSING_STOCK']) + ')</td></tr>' : '') +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Total cost of sales' : 'Jumlah kos jualan') + '</td><td class="right bold">' + fmtNum(res.is.cos) + '</td></tr>' +
-'</tbody></table>' +
-
-// Note 13 - Administrative Expenses
-'<div class="section-title">' + (res.bs.borr > 0 ? '13' : '12') + '. ' + (isEN ? 'ADMINISTRATIVE EXPENSES' : 'PERBELANJAAN PENTADBIRAN') + '</div>' +
-'<p class="note-text">' + (isEN ? 'Included in administrative expenses are:' : 'Termasuk dalam perbelanjaan pentadbiran adalah:') + '</p>' +
-'<table class="fs"><tbody>' +
-(res.is.details['SALARY'] > 0 ? '<tr><td style="width:60%">' + (isEN ? 'Staff costs (salaries, wages, EPF, SOCSO)' : 'Kos kakitangan (gaji, upah, KWSP, PERKESO)') + '</td><td class="right">' + fmtNum(res.is.details['SALARY'] + (res.is.details['EPF'] || 0) + (res.is.details['SOCSO'] || 0)) + '</td></tr>' : '') +
-((subledgerTotals.ppe.currentDep || res.is.details['DEPRECIATION'] || 0) > 0 ? '<tr><td>' + (isEN ? 'Depreciation of property, plant and equipment' : 'Susut nilai hartanah, loji dan peralatan') + '</td><td class="right">' + fmtNum(subledgerTotals.ppe.currentDep || res.is.details['DEPRECIATION'] || 0) + '</td></tr>' : '') +
-(res.is.details['RENT'] > 0 ? '<tr><td>' + (isEN ? 'Rental of premises' : 'Sewa premis') + '</td><td class="right">' + fmtNum(res.is.details['RENT']) + '</td></tr>' : '') +
-(res.is.details['UTILITIES'] > 0 ? '<tr><td>' + (isEN ? 'Utilities' : 'Utiliti') + '</td><td class="right">' + fmtNum(res.is.details['UTILITIES']) + '</td></tr>' : '') +
-(res.is.details['PROFESSIONAL_FEES'] > 0 ? '<tr><td>' + (isEN ? 'Professional fees' : 'Yuran profesional') + '</td><td class="right">' + fmtNum(res.is.details['PROFESSIONAL_FEES']) + '</td></tr>' : '') +
-(res.is.details['MARKETING'] > 0 ? '<tr><td>' + (isEN ? 'Marketing and advertising' : 'Pemasaran dan pengiklanan') + '</td><td class="right">' + fmtNum(res.is.details['MARKETING']) + '</td></tr>' : '') +
-(res.is.details['TRANSPORT'] > 0 ? '<tr><td>' + (isEN ? 'Transport and travelling' : 'Pengangkutan dan perjalanan') + '</td><td class="right">' + fmtNum(res.is.details['TRANSPORT']) + '</td></tr>' : '') +
-(res.is.details['REPAIR_MAINTENANCE'] > 0 ? '<tr><td>' + (isEN ? 'Repairs and maintenance' : 'Pembaikan dan penyelenggaraan') + '</td><td class="right">' + fmtNum(res.is.details['REPAIR_MAINTENANCE']) + '</td></tr>' : '') +
-(res.is.details['INSURANCE'] > 0 ? '<tr><td>' + (isEN ? 'Insurance' : 'Insurans') + '</td><td class="right">' + fmtNum(res.is.details['INSURANCE']) + '</td></tr>' : '') +
-(res.is.details['BANK_CHARGES'] > 0 ? '<tr><td>' + (isEN ? 'Bank charges' : 'Caj bank') + '</td><td class="right">' + fmtNum(res.is.details['BANK_CHARGES']) + '</td></tr>' : '') +
-(res.is.details['ENTERTAINMENT'] > 0 ? '<tr><td>' + (isEN ? 'Entertainment' : 'Keraian') + '</td><td class="right">' + fmtNum(res.is.details['ENTERTAINMENT']) + '</td></tr>' : '') +
-// Calculate other expenses
-(() => {
-  const knownExp = (res.is.details['SALARY'] || 0) + (res.is.details['EPF'] || 0) + (res.is.details['SOCSO'] || 0) + 
-    (subledgerTotals.ppe.currentDep || res.is.details['DEPRECIATION'] || 0) + (res.is.details['RENT'] || 0) + 
-    (res.is.details['UTILITIES'] || 0) + (res.is.details['PROFESSIONAL_FEES'] || 0) + (res.is.details['MARKETING'] || 0) + 
-    (res.is.details['TRANSPORT'] || 0) + (res.is.details['REPAIR_MAINTENANCE'] || 0) + (res.is.details['INSURANCE'] || 0) + 
-    (res.is.details['BANK_CHARGES'] || 0) + (res.is.details['ENTERTAINMENT'] || 0);
-  const other = (res.is.adm || 0) - knownExp;
-  return other > 100 ? '<tr><td>' + (isEN ? 'Other expenses' : 'Perbelanjaan lain') + '</td><td class="right">' + fmtNum(Math.round(other)) + '</td></tr>' : '';
-})() +
-'<tr style="border-top:1px solid #000"><td class="bold">' + (isEN ? 'Total administrative expenses' : 'Jumlah perbelanjaan pentadbiran') + '</td><td class="right bold">' + fmtNum(res.is.adm) + '</td></tr>' +
-'</tbody></table>' +
-'</div>' +
-
-// Notes Page 6 - Finance Costs, Tax, Related Parties
-'<div class="page">' +
-'<div class="company-header">' + coName.toUpperCase() + ' (' + coReg + ')</div>' +
-'<div class="header"><h2>' + L.notes + ' (' + (isEN ? 'continued' : 'sambungan') + ')</h2></div>' +
-
-// Note 14 - Finance Costs
-(res.is.fin > 0 ?
-'<div class="section-title">' + (res.bs.borr > 0 ? '14' : '13') + '. ' + (isEN ? 'FINANCE COSTS' : 'KOS KEWANGAN') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Interest expense on borrowings' : 'Perbelanjaan faedah atas pinjaman') + '</td><td class="right">' + fmtNum(res.is.fin) + '</td></tr>' +
-'</tbody></table>'
-: '') +
-
-// Note 15 - Taxation
-'<div class="section-title">' + (res.bs.borr > 0 ? (res.is.fin > 0 ? '15' : '14') : (res.is.fin > 0 ? '14' : '13')) + '. ' + (isEN ? 'TAXATION' : 'CUKAI') + '</div>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Current tax' : 'Cukai semasa') + '</td><td class="right">' + fmtNum(res.is.tax) + '</td></tr>' +
-'</tbody></table>' +
-'<p class="note-text">' + (isEN ? 'Malaysian income tax is calculated at the statutory tax rate of ' + taxInfo + ' on the estimated chargeable income for the year.' : 'Cukai pendapatan Malaysia dikira pada kadar cukai berkanun sebanyak ' + taxInfo + ' ke atas anggaran pendapatan bercukai bagi tahun tersebut.') + '</p>' +
-
-// Tax Computation Schedule
-'<p class="note-text"><strong>' + (isEN ? 'Tax Computation:' : 'Pengiraan Cukai:') + '</strong></p>' +
-'<table class="fs"><tbody>' +
-'<tr><td style="width:60%">' + (isEN ? 'Profit/(Loss) before taxation' : 'Untung/(Rugi) sebelum cukai') + '</td><td class="right">' + fmtNum(res.is.pbt) + '</td></tr>' +
-(res.taxComputation?.totalAddBack > 0 ? '<tr><td>' + (isEN ? 'Add: Non-deductible expenses' : 'Tambah: Perbelanjaan tidak dibenarkan') + '</td><td class="right">' + fmtNum(res.taxComputation.totalAddBack) + '</td></tr>' : '') +
-'<tr><td><strong>' + (isEN ? 'Adjusted profit' : 'Keuntungan terlaras') + '</strong></td><td class="right"><strong>' + fmtNum(res.taxComputation?.adjustedProfit ?? res.is.pbt) + '</strong></td></tr>' +
-(res.taxComputation?.capitalAllowance > 0 ? '<tr><td>' + (isEN ? 'Less: Capital allowance' : 'Tolak: Elaun modal') + '</td><td class="right">(' + fmtNum(res.taxComputation.capitalAllowance) + ')</td></tr>' : '') +
-(res.taxComputation?.otherDeductions > 0 ? '<tr><td>' + (isEN ? 'Less: Other deductions/reliefs' : 'Tolak: Potongan/pelepasan lain') + '</td><td class="right">(' + fmtNum(res.taxComputation.otherDeductions) + ')</td></tr>' : '') +
-'<tr><td><strong>' + (isEN ? 'Chargeable income' : 'Pendapatan bercukai') + '</strong></td><td class="right"><strong>' + fmtNum(res.taxComputation?.taxableIncome ?? Math.max(0, res.is.pbt)) + '</strong></td></tr>' +
-'<tr><td>' + (isEN ? 'Tax at statutory rate' : 'Cukai pada kadar berkanun') + '</td><td class="right">' + fmtNum(res.taxComputation?.grossTax ?? res.is.tax) + '</td></tr>' +
-(res.taxComputation?.zakat > 0 ? '<tr><td>' + (isEN ? 'Less: Zakat rebate' : 'Tolak: Rebat zakat') + '</td><td class="right">(' + fmtNum(res.taxComputation.zakat) + ')</td></tr>' : '') +
-'<tr style="border-top: 2px solid #000;"><td><strong>' + (isEN ? 'Tax payable' : 'Cukai kena bayar') + '</strong></td><td class="right"><strong>' + fmtNum(res.is.tax) + '</strong></td></tr>' +
-'</tbody></table>' +
-
-(isEN ? '<p class="note-text">A reconciliation of income tax expense applicable to profit before taxation at the statutory income tax rate to income tax expense at the effective income tax rate of the Company is not presented as there are no material reconciling items.</p>' : '<p class="note-text">Penyesuaian perbelanjaan cukai pendapatan yang berkenaan dengan keuntungan sebelum cukai pada kadar cukai berkanun kepada perbelanjaan cukai pendapatan pada kadar cukai efektif Syarikat tidak dibentangkan kerana tiada item penyesuaian yang material.</p>') +
-
-// Note 16 - Related Party Disclosures
-'<div class="section-title">' + (res.bs.borr > 0 ? (res.is.fin > 0 ? '16' : '15') : (res.is.fin > 0 ? '15' : '14')) + '. ' + (isEN ? 'RELATED PARTY DISCLOSURES' : 'PENDEDAHAN PIHAK BERKAITAN') + '</div>' +
-'<p class="note-text"><strong>(a) ' + (isEN ? 'Identities of related parties' : 'Identiti pihak berkaitan') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'The Company has related party relationships with its directors and key management personnel.' : 'Syarikat mempunyai hubungan pihak berkaitan dengan pengarahnya dan kakitangan pengurusan utama.') + '</p>' +
-'<p class="note-text"><strong>(b) ' + (isEN ? 'Key management personnel compensation' : 'Pampasan kakitangan pengurusan utama') + '</strong></p>' +
-'<table class="fs" style="width:100%;"><tbody>' +
-// V10: Directors' remuneration - Enterprise uses ownerSalary addback, Sdn Bhd uses DIRECTOR_FEE classification
-'<tr><td style="width:60%;padding-right:20px;">' + (isEN ? 'Directors\' remuneration' : 'Imbuhan pengarah') + '</td><td class="right" style="text-align:right;width:40%;">' + 
-  (companyType === 'ENTERPRISE' 
-    ? fmtNum(parseFloat(taxSettings.addBackExpenses?.ownerSalary) || res.is.details['DIRECTOR_FEE'] || 0)
-    : fmtNum(res.is.details['DIRECTOR_FEE'] || 0)) + 
-'</td></tr>' +
-'</tbody></table>' +
-'<p class="note-text">' + (isEN ? 'The remuneration of directors is determined by the shareholders having regard to the performance of individuals and market trends.' : 'Imbuhan pengarah ditentukan oleh pemegang saham dengan mengambil kira prestasi individu dan trend pasaran.') + '</p>' +
-
-// Note 17 - Auditors' Remuneration - V10: Only show if actual AUDIT_FEE or PROFESSIONAL_FEE exists
-'<div class="section-title">' + (res.bs.borr > 0 ? (res.is.fin > 0 ? '17' : '16') : (res.is.fin > 0 ? '16' : '15')) + '. ' + (isEN ? 'AUDITORS\' REMUNERATION' : 'IMBUHAN JURUAUDIT') + '</div>' +
-'<table class="fs" style="width:100%;"><tbody>' +
-'<tr><td style="width:60%;padding-right:20px;">' + (isEN ? 'Statutory audit fees' : 'Yuran audit berkanun') + '</td><td class="right" style="text-align:right;width:40%;">' + fmtNum(res.is.details['AUDIT_FEE'] || 0) + '</td></tr>' +
-'</tbody></table>' +
-'</div>' +
-
-'</body></html>';
-      
-      return html;
-    } catch (err) {
-      console.error('Error generating FS:', err);
-      alert('Error generating financial statements: ' + err.message);
-      return null;
-    }
+    const model = getStatutoryDraft(lang);
+    return model ? renderStatutoryDraftHtml(model) : null;
   };
-  
-  // ============================================
-  // PROFESSIONAL WORD DOCUMENT GENERATOR (HTML-based)
-  // Word-stable with proper borders on amount columns only
-  // ============================================
-  
-  // Escape HTML helper
-  const escapeHtml = (s) => String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  
-  // Word CSS - professional formatting
-  const WORD_CSS = `
-@page { size: A4; margin: 2cm; }
-body { font-family: "Times New Roman", Times, serif; font-size: 11pt; color: #000; line-height: 1.4; }
-h1, h2, h3 { margin: 0; padding: 0; }
-.p-center { text-align: center; }
-.small { font-size: 10pt; }
-.muted { color: #333; }
-.sp-1 { margin-top: 6pt; }
-.sp-2 { margin-top: 12pt; }
-.sp-3 { margin-top: 18pt; }
-
-/* Page blocks */
-.page { page-break-after: always; }
-.page:last-child { page-break-after: auto; }
-
-/* Word page break hint */
-.w-pb { mso-special-character: line-break; page-break-before: always; }
-
-/* Financial Statement Tables */
-table.fs { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; margin: 10pt 0; }
-table.fs th, table.fs td { padding: 3pt 5pt; vertical-align: top; border: none; }
-table.fs thead th { font-weight: bold; text-align: center; }
-.desc { text-align: left; }
-.note { text-align: center; width: 8%; }
-.amt { text-align: right; white-space: nowrap; }
-.bold { font-weight: bold; }
-.ind1 { padding-left: 15pt !important; }
-.ind2 { padding-left: 30pt !important; }
-
-/* Lines ONLY under amount columns - inner div prevents border bleed */
-.amt-line-top > div { border-top: 1px solid #000; padding-top: 2pt; }
-.amt-line-bottom > div { border-bottom: 1px solid #000; padding-bottom: 2pt; }
-.amt-line-double > div { border-bottom: 3px double #000; padding-bottom: 2pt; }
-
-/* Header row bottom border */
-.hdr-border > div { border-bottom: 1px solid #000; padding-bottom: 3pt; font-weight: bold; }
-
-/* Notes tables */
-table.noteTbl { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; margin: 8pt 0; }
-table.noteTbl th, table.noteTbl td { padding: 2pt 4pt; border: none; vertical-align: top; }
-
-/* Section headers */
-.section-title { font-size: 12pt; font-weight: bold; text-align: center; margin: 15pt 0 10pt 0; text-transform: uppercase; }
-.section-subtitle { font-size: 11pt; text-align: center; margin-bottom: 15pt; }
-
-/* Integral notes text */
-.integral-note { font-size: 9pt; font-style: italic; text-align: center; margin-top: 20pt; color: #333; }
-
-/* Note section styling */
-.note-title { font-size: 11pt; font-weight: bold; margin: 15pt 0 8pt 0; }
-.note-text { margin: 5pt 0 10pt 0; text-align: justify; }
-`;
-
-  // Wrap HTML for Word
-  const wrapWordHtml = ({ title, bodyHtml }) => {
-    return `<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office"
-      xmlns:w="urn:schemas-microsoft-com:office:word"
-      xmlns="http://www.w3.org/TR/REC-html40">
-<head>
-<meta charset="utf-8"/>
-<meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
-<meta name="ProgId" content="Word.Document"/>
-<meta name="Generator" content="Management Account Automation"/>
-<title>${escapeHtml(title)}</title>
-<style>${WORD_CSS}</style>
-</head>
-<body>
-${bodyHtml}
-</body>
-</html>`.trim();
-  };
-
-  // Generate Professional Word Document
   const generateProfessionalWordDoc = (lang = 'EN') => {
-    if (!res) return null;
-    
-    const coName = companyName || 'Company Name';
-    const coReg = companyRegNo || '____________';
-    const isEN = lang === 'EN';
-    const stdName = config?.fullStandard || 'Malaysian Private Entities Reporting Standard';
-    const genDate = new Date().toLocaleDateString('en-MY', { day: 'numeric', month: 'long', year: 'numeric' });
-    
-    // Labels
-    const L = {
-      title: isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN',
-      forYear: isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR',
-      contents: isEN ? 'CONTENTS' : 'KANDUNGAN',
-      page: isEN ? 'Page' : 'Muka Surat',
-      sofp: isEN ? 'STATEMENT OF FINANCIAL POSITION' : 'PENYATA KEDUDUKAN KEWANGAN',
-      sopl: isEN ? 'STATEMENT OF PROFIT OR LOSS AND OTHER COMPREHENSIVE INCOME' : 'PENYATA UNTUNG RUGI DAN PENDAPATAN KOMPREHENSIF LAIN',
-      soce: isEN ? 'STATEMENT OF CHANGES IN EQUITY' : 'PENYATA PERUBAHAN EKUITI',
-      socf: isEN ? 'STATEMENT OF CASH FLOWS' : 'PENYATA ALIRAN TUNAI',
-      notes: isEN ? 'NOTES TO THE FINANCIAL STATEMENTS' : 'NOTA-NOTA KEPADA PENYATA KEWANGAN',
-      asAt: isEN ? 'AS AT' : 'PADA',
-      note: isEN ? 'Note' : 'Nota',
-      rm: 'RM',
-      assets: isEN ? 'ASSETS' : 'ASET',
-      nca: isEN ? 'Non-Current Assets' : 'Aset Bukan Semasa',
-      ppe: isEN ? 'Property, plant and equipment' : 'Hartanah, loji dan peralatan',
-      ca: isEN ? 'Current Assets' : 'Aset Semasa',
-      inventories: isEN ? 'Inventories' : 'Inventori',
-      tradeRec: isEN ? 'Trade and other receivables' : 'Penghutang perdagangan dan lain-lain',
-      cashBank: isEN ? 'Cash and bank balances' : 'Tunai dan baki bank',
-      totalAssets: isEN ? 'TOTAL ASSETS' : 'JUMLAH ASET',
-      equityLiab: isEN ? 'EQUITY AND LIABILITIES' : 'EKUITI DAN LIABILITI',
-      equity: isEN ? 'Equity' : 'Ekuiti',
-      shareCap: isEN ? 'Share capital' : 'Modal saham',
-      retained: isEN ? 'Retained earnings' : 'Pendapatan tertahan',
-      totalEquity: isEN ? 'Total Equity' : 'Jumlah Ekuiti',
-      cl: isEN ? 'Current Liabilities' : 'Liabiliti Semasa',
-      tradePay: isEN ? 'Trade and other payables' : 'Pemiutang perdagangan dan lain-lain',
-      borrowings: isEN ? 'Borrowings' : 'Pinjaman',
-      taxPayable: isEN ? 'Tax payable' : 'Cukai kena bayar',
-      totalLiab: isEN ? 'Total Liabilities' : 'Jumlah Liabiliti',
-      totalEL: isEN ? 'TOTAL EQUITY AND LIABILITIES' : 'JUMLAH EKUITI DAN LIABILITI',
-      revenue: isEN ? 'Revenue' : 'Hasil',
-      costOfSales: isEN ? 'Cost of sales' : 'Kos jualan',
-      grossProfit: isEN ? 'Gross profit' : 'Untung kasar',
-      otherIncome: isEN ? 'Other income' : 'Pendapatan lain',
-      adminExp: isEN ? 'Administrative expenses' : 'Perbelanjaan pentadbiran',
-      finCosts: isEN ? 'Finance costs' : 'Kos kewangan',
-      pbt: isEN ? 'Profit before taxation' : 'Untung sebelum cukai',
-      tax: isEN ? 'Taxation' : 'Cukai',
-      profitYear: isEN ? 'Profit for the financial year' : 'Untung bagi tahun kewangan',
-      oci: isEN ? 'Other comprehensive income' : 'Pendapatan komprehensif lain',
-      totalCI: isEN ? 'Total comprehensive income for the year' : 'Jumlah pendapatan komprehensif bagi tahun',
-      integral: isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang dilampirkan merupakan sebahagian yang tidak terpisahkan daripada penyata kewangan ini.',
-      genOn: isEN ? 'Generated on' : 'Dijana pada',
-      incMalaysia: isEN ? 'Incorporation to be verified' : 'Pemerbadanan untuk disahkan',
-      regNo: isEN ? 'Registration No.' : 'No. Pendaftaran',
-    };
-    
-    const fmtNum = (n) => {
-      if (n == null || n === 0) return '-';
-      const num = Number(n);
-      if (num < 0) return `(${Math.abs(num).toLocaleString('en-MY')})`;
-      return num.toLocaleString('en-MY');
-    };
-    
-    // Amount cell with optional line style (inner div for border isolation)
-    const amtCell = (val, lineType = '', bold = false) => {
-      const cls = ['amt', lineType, bold ? 'bold' : ''].filter(Boolean).join(' ');
-      return `<td class="${cls}"><div>${val}</div></td>`;
-    };
-    
-    // Standard colgroup for 4-column tables
-    const colgroup4 = `<colgroup><col style="width:60%"/><col style="width:8%"/><col style="width:16%"/><col style="width:16%"/></colgroup>`;
-    
-    // Standard colgroup for 3-column tables (equity, some CF)
-    const colgroup3eq = `<colgroup><col style="width:40%"/><col style="width:20%"/><col style="width:20%"/><col style="width:20%"/></colgroup>`;
-    const colgroup3cf = `<colgroup><col style="width:60%"/><col style="width:20%"/><col style="width:20%"/></colgroup>`;
-    
-    // ========== PAGE 1: COVER ==========
-    const coverPage = `
-<div class="page">
-  <table style="width:100%; height:22cm;">
-    <tr>
-      <td style="text-align:center; vertical-align:middle;">
-        <div style="font-size:16pt; font-weight:bold;">${escapeHtml(coName.toUpperCase())}</div>
-        <div class="sp-1" style="font-size:11pt;">(${L.regNo} ${escapeHtml(coReg)})</div>
-        <div style="font-size:11pt;">(${L.incMalaysia})</div>
-        <div class="sp-3" style="font-size:14pt; font-weight:bold;">${L.title}</div>
-        <div class="sp-2" style="font-size:12pt;">${L.forYear}</div>
-        <div style="font-size:12pt; font-weight:bold;">31 DECEMBER ${currentYear}</div>
-        <div class="sp-3 small muted">${escapeHtml(stdName)}</div>
-        <div class="sp-2 small muted">${L.genOn}: ${escapeHtml(genDate)}</div>
-      </td>
-    </tr>
-  </table>
-</div>`;
-
-    // ========== PAGE 2: TABLE OF CONTENTS ==========
-    const tocPage = `
-<div class="page">
-  <div class="section-title">${L.contents}</div>
-  <table style="width:60%; margin:30pt auto;">
-    <tr><td style="padding:5pt 0;">${L.sofp}</td><td style="text-align:right; width:50px;">1</td></tr>
-    <tr><td style="padding:5pt 0;">${L.sopl}</td><td style="text-align:right;">2</td></tr>
-    <tr><td style="padding:5pt 0;">${L.soce}</td><td style="text-align:right;">3</td></tr>
-    <tr><td style="padding:5pt 0;">${L.socf}</td><td style="text-align:right;">4</td></tr>
-    <tr><td style="padding:5pt 0;">${L.notes}</td><td style="text-align:right;">5 - 8</td></tr>
-  </table>
-</div>`;
-
-    // ========== PAGE 3: STATEMENT OF FINANCIAL POSITION ==========
-    let bsRows = '';
-    
-    // Header row
-    bsRows += `<tr>
-      <td class="desc"></td>
-      <td class="note hdr-border"><div>${L.note}</div></td>
-      <td class="amt hdr-border"><div>${currentYear}<br/>${L.rm}</div></td>
-      <td class="amt hdr-border"><div>${currentYear - 1}<br/>${L.rm}</div></td>
-    </tr>`;
-    
-    // ASSETS
-    bsRows += `<tr><td class="desc bold">${L.assets}</td><td class="note"></td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    bsRows += `<tr><td class="desc bold">${L.nca}</td><td class="note"></td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    if (res.bs.ppe > 0) {
-      bsRows += `<tr><td class="desc ind1">${L.ppe}</td><td class="note">3</td>${amtCell(fmtNum(res.bs.ppe))}${amtCell('-')}</tr>`;
-    }
-    bsRows += `<tr><td class="desc"></td><td class="note"></td>${amtCell(fmtNum(res.bs.ppe || 0), 'amt-line-bottom')}${amtCell('-', 'amt-line-bottom')}</tr>`;
-    
-    bsRows += `<tr><td class="desc bold" style="padding-top:10pt;">${L.ca}</td><td class="note"></td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    if (res.bs.inv > 0) {
-      bsRows += `<tr><td class="desc ind1">${L.inventories}</td><td class="note">4</td>${amtCell(fmtNum(res.bs.inv))}${amtCell('-')}</tr>`;
-    }
-    if (res.bs.tr > 0) {
-      bsRows += `<tr><td class="desc ind1">${L.tradeRec}</td><td class="note">5</td>${amtCell(fmtNum(res.bs.tr))}${amtCell('-')}</tr>`;
-    }
-    if (res.bs.or > 0) {
-      bsRows += `<tr><td class="desc ind1">${isEN ? 'Other receivables' : 'Penghutang lain'}</td><td class="note"></td>${amtCell(fmtNum(res.bs.or))}${amtCell('-')}</tr>`;
-    }
-    bsRows += `<tr><td class="desc ind1">${L.cashBank}</td><td class="note">6</td>${amtCell(fmtNum(res.bs.cash))}${amtCell('-')}</tr>`;
-    bsRows += `<tr><td class="desc"></td><td class="note"></td>${amtCell(fmtNum(res.bs.totCA), 'amt-line-bottom')}${amtCell('-', 'amt-line-bottom')}</tr>`;
-    
-    bsRows += `<tr><td class="desc bold">${L.totalAssets}</td><td class="note"></td>${amtCell(fmtNum(res.bs.totA), 'amt-line-double', true)}${amtCell('-', 'amt-line-double', true)}</tr>`;
-    
-    // EQUITY AND LIABILITIES
-    bsRows += `<tr><td class="desc bold" style="padding-top:15pt;">${L.equityLiab}</td><td class="note"></td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    bsRows += `<tr><td class="desc bold">${L.equity}</td><td class="note"></td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    bsRows += `<tr><td class="desc ind1">${L.shareCap}</td><td class="note">7</td>${amtCell(fmtNum(res.bs.cap))}${amtCell('-')}</tr>`;
-    bsRows += `<tr><td class="desc ind1">${L.retained}</td><td class="note"></td>${amtCell(fmtNum((res.bs.ret || 0) + (res.bs.cyp || 0)))}${amtCell('-')}</tr>`;
-    bsRows += `<tr><td class="desc bold">${L.totalEquity}</td><td class="note"></td>${amtCell(fmtNum(res.bs.totE), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-
-    bsRows += `<tr><td class="desc bold" style="padding-top:10pt;">${L.cl}</td><td class="note"></td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    if ((res.bs.tp || 0) > 0) {
-      bsRows += `<tr><td class="desc ind1">${L.tradePay}</td><td class="note">8</td>${amtCell(fmtNum(res.bs.tp))}${amtCell('-')}</tr>`;
-    }
-    if ((res.bs.op || 0) > 0) {
-      bsRows += `<tr><td class="desc ind1">${isEN ? 'Other payables and accruals' : 'Pemiutang lain dan akruan'}</td><td class="note"></td>${amtCell(fmtNum(res.bs.op))}${amtCell('-')}</tr>`;
-    }
-    if ((res.bs.taxPay || 0) > 0) {
-      bsRows += `<tr><td class="desc ind1">${L.taxPayable}</td><td class="note"></td>${amtCell(fmtNum(res.bs.taxPay))}${amtCell('-')}</tr>`;
-    }
-    if ((res.bs.borr || 0) > 0) {
-      bsRows += `<tr><td class="desc ind1">${L.borrowings}</td><td class="note">9</td>${amtCell(fmtNum(res.bs.borr))}${amtCell('-')}</tr>`;
-    }
-    bsRows += `<tr><td class="desc bold">${L.totalLiab}</td><td class="note"></td>${amtCell(fmtNum(res.bs.totL), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-    
-    bsRows += `<tr><td class="desc bold" style="padding-top:8pt;">${L.totalEL}</td><td class="note"></td>${amtCell(fmtNum(res.bs.totA), 'amt-line-double', true)}${amtCell('-', 'amt-line-double', true)}</tr>`;
-    
-    const bsPage = `
-<div class="page">
-  <div class="section-title">${L.sofp}</div>
-  <div class="section-subtitle">${L.asAt} 31 DECEMBER ${currentYear}</div>
-  <table class="fs">${colgroup4}<tbody>${bsRows}</tbody></table>
-  <div class="integral-note">${L.integral}</div>
-</div>`;
-
-    // ========== PAGE 4: INCOME STATEMENT ==========
-    let isRows = '';
-    
-    isRows += `<tr>
-      <td class="desc"></td>
-      <td class="note hdr-border"><div>${L.note}</div></td>
-      <td class="amt hdr-border"><div>${currentYear}<br/>${L.rm}</div></td>
-      <td class="amt hdr-border"><div>${currentYear - 1}<br/>${L.rm}</div></td>
-    </tr>`;
-    
-    isRows += `<tr><td class="desc">${L.revenue}</td><td class="note">10</td>${amtCell(fmtNum(res.is.rev))}${amtCell('-')}</tr>`;
-    isRows += `<tr><td class="desc">${L.costOfSales}</td><td class="note"></td>${amtCell('(' + fmtNum(res.is.cos) + ')')}${amtCell('-')}</tr>`;
-    isRows += `<tr><td class="desc bold">${L.grossProfit}</td><td class="note"></td>${amtCell(fmtNum(res.is.gp), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-    
-    if (res.is.oi > 0) {
-      isRows += `<tr><td class="desc">${L.otherIncome}</td><td class="note">11</td>${amtCell(fmtNum(res.is.oi))}${amtCell('-')}</tr>`;
-    }
-    isRows += `<tr><td class="desc">${L.adminExp}</td><td class="note">12</td>${amtCell('(' + fmtNum(res.is.adm) + ')')}${amtCell('-')}</tr>`;
-    if (res.is.fin > 0) {
-      isRows += `<tr><td class="desc">${L.finCosts}</td><td class="note"></td>${amtCell('(' + fmtNum(res.is.fin) + ')')}${amtCell('-')}</tr>`;
-    }
-    
-    isRows += `<tr><td class="desc bold">${L.pbt}</td><td class="note"></td>${amtCell(fmtNum(res.is.pbt), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-    isRows += `<tr><td class="desc">${L.tax}</td><td class="note">13</td>${amtCell(res.is.tax > 0 ? '(' + fmtNum(res.is.tax) + ')' : '-')}${amtCell('-')}</tr>`;
-    isRows += `<tr><td class="desc bold">${L.profitYear}</td><td class="note"></td>${amtCell(fmtNum(res.is.np), 'amt-line-double', true)}${amtCell('-', 'amt-line-double', true)}</tr>`;
-    
-    isRows += `<tr><td class="desc" style="padding-top:12pt;"><em>${L.oci}</em></td><td class="note"></td>${amtCell('-')}${amtCell('-')}</tr>`;
-    isRows += `<tr><td class="desc bold">${L.totalCI}</td><td class="note"></td>${amtCell(fmtNum(res.is.np), 'amt-line-double', true)}${amtCell('-', 'amt-line-double', true)}</tr>`;
-    
-    const isPage = `
-<div class="page">
-  <div class="section-title">${L.sopl}</div>
-  <div class="section-subtitle">${L.forYear} 31 DECEMBER ${currentYear}</div>
-  <table class="fs">${colgroup4}<tbody>${isRows}</tbody></table>
-  <div class="integral-note">${L.integral}</div>
-</div>`;
-
-    // ========== PAGE 5: STATEMENT OF CHANGES IN EQUITY ==========
-    // Opening balances: res.bs.ret = prior year retained (opening of current year)
-    const openingRE = res.bs.ret || 0;
-    const openingCap = res.bs.cap || 0;
-    const openingTotal = openingCap + openingRE;
-    const closingRE = (res.bs.ret || 0) + (res.bs.cyp || 0);
-
-    let eqRows = '';
-    eqRows += `<tr>
-      <td class="desc"></td>
-      <td class="amt hdr-border"><div>${L.shareCap}<br/>${L.rm}</div></td>
-      <td class="amt hdr-border"><div>${L.retained}<br/>${L.rm}</div></td>
-      <td class="amt hdr-border"><div>${isEN ? 'Total' : 'Jumlah'}<br/>${L.rm}</div></td>
-    </tr>`;
-
-    eqRows += `<tr><td class="desc">${isEN ? 'Balance at 1 January' : 'Baki pada 1 Januari'} ${currentYear}</td>${amtCell(fmtNum(openingCap))}${amtCell(fmtNum(openingRE))}${amtCell(fmtNum(openingTotal))}</tr>`;
-    eqRows += `<tr><td class="desc">${L.profitYear}</td>${amtCell('-')}${amtCell(fmtNum(res.is.np))}${amtCell(fmtNum(res.is.np))}</tr>`;
-    eqRows += `<tr><td class="desc bold">${isEN ? 'Balance at 31 December' : 'Baki pada 31 Disember'} ${currentYear}</td>${amtCell(fmtNum(openingCap), 'amt-line-double', true)}${amtCell(fmtNum(closingRE), 'amt-line-double', true)}${amtCell(fmtNum(res.bs.totE), 'amt-line-double', true)}</tr>`;
-    
-    const eqPage = `
-<div class="page">
-  <div class="section-title">${L.soce}</div>
-  <div class="section-subtitle">${L.forYear} 31 DECEMBER ${currentYear}</div>
-  <table class="fs">${colgroup3eq}<tbody>${eqRows}</tbody></table>
-  <div class="integral-note">${L.integral}</div>
-</div>`;
-
-    // ========== PAGE 6: CASH FLOW STATEMENT ==========
-    let cfRows = '';
-    cfRows += `<tr>
-      <td class="desc"></td>
-      <td class="amt hdr-border"><div>${currentYear}<br/>${L.rm}</div></td>
-      <td class="amt hdr-border"><div>${currentYear - 1}<br/>${L.rm}</div></td>
-    </tr>`;
-    
-    cfRows += `<tr><td class="desc bold">${isEN ? 'Cash flows from operating activities' : 'Aliran tunai daripada aktiviti operasi'}</td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    cfRows += `<tr><td class="desc ind1">${L.profitYear}</td>${amtCell(fmtNum(res.is.np))}${amtCell('-')}</tr>`;
-    cfRows += `<tr><td class="desc ind1">${isEN ? 'Adjustments for:' : 'Pelarasan untuk:'}</td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    if (res.is.dep > 0) {
-      cfRows += `<tr><td class="desc ind2">${isEN ? 'Depreciation' : 'Susut nilai'}</td>${amtCell(fmtNum(res.is.dep))}${amtCell('-')}</tr>`;
-    }
-    cfRows += `<tr><td class="desc ind1">${isEN ? 'Operating profit before working capital changes' : 'Keuntungan operasi sebelum perubahan modal kerja'}</td>${amtCell(fmtNum((res.is.np || 0) + (res.is.dep || 0)), 'amt-line-bottom')}${amtCell('-', 'amt-line-bottom')}</tr>`;
-    
-    if (res.bs.inv > 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? 'Increase in inventories' : 'Kenaikan inventori'}</td>${amtCell('(' + fmtNum(res.bs.inv) + ')')}${amtCell('-')}</tr>`;
-    }
-    if ((res.bs.tr || 0) > 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? '(Increase)/Decrease in trade and other receivables' : '(Pertambahan)/Pengurangan dalam penghutang'}</td>${amtCell('(' + fmtNum(res.bs.tr) + ')')}${amtCell('-')}</tr>`;
-    }
-    const totalPayables = (res.bs.tp || 0) + (res.bs.op || 0);
-    if (totalPayables > 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? 'Increase/(Decrease) in trade and other payables' : 'Pertambahan/(Pengurangan) dalam pemiutang'}</td>${amtCell(fmtNum(totalPayables))}${amtCell('-')}</tr>`;
-    }
-    const cashFromOps = (res.is.np || 0) + (res.is.dep || 0) - (res.bs.tr || 0) - (res.bs.inv || 0) + totalPayables;
-    cfRows += `<tr><td class="desc bold">${isEN ? 'Cash generated from operations' : 'Tunai dijana daripada operasi'}</td>${amtCell(fmtNum(cashFromOps), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-    
-    cfRows += `<tr><td class="desc bold" style="padding-top:12pt;">${isEN ? 'Cash flows from investing activities' : 'Aliran tunai daripada aktiviti pelaburan'}</td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    if (res.bs.ppe > 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? 'Purchase of property, plant and equipment' : 'Pembelian hartanah, loji dan peralatan'}</td>${amtCell('(' + fmtNum(res.bs.ppe_cost || res.bs.ppe) + ')')}${amtCell('-')}</tr>`;
-    }
-    const invTotal = -(res.bs.ppe_cost || res.bs.ppe || 0);
-    cfRows += `<tr><td class="desc bold">${isEN ? 'Net cash used in investing activities' : 'Tunai bersih digunakan dalam aktiviti pelaburan'}</td>${amtCell(fmtNum(invTotal), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-    
-    cfRows += `<tr><td class="desc bold" style="padding-top:12pt;">${isEN ? 'Cash flows from financing activities' : 'Aliran tunai daripada aktiviti pembiayaan'}</td><td class="amt"><div></div></td><td class="amt"><div></div></td></tr>`;
-    if ((res.cf.capitalInjection || 0) > 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? 'Proceeds from issuance of share capital' : 'Hasil daripada penerbitan modal saham'}</td>${amtCell(fmtNum(res.cf.capitalInjection))}${amtCell('-')}</tr>`;
-    }
-    if ((res.cf.loanProceeds || 0) > 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? 'Proceeds from borrowings' : 'Hasil daripada pinjaman'}</td>${amtCell(fmtNum(res.cf.loanProceeds))}${amtCell('-')}</tr>`;
-    }
-    if ((res.cf.loanRepayments || 0) !== 0) {
-      cfRows += `<tr><td class="desc ind1">${isEN ? 'Repayment of borrowings' : 'Bayaran balik pinjaman'}</td>${amtCell(fmtNum(res.cf.loanRepayments))}${amtCell('-')}</tr>`;
-    }
-    const finTotal = (res.cf.capitalInjection || 0) + (res.cf.loanProceeds || 0) + (res.cf.loanRepayments || 0);
-    cfRows += `<tr><td class="desc bold">${isEN ? 'Net cash from financing activities' : 'Tunai bersih daripada aktiviti pembiayaan'}</td>${amtCell(fmtNum(finTotal), 'amt-line-bottom', true)}${amtCell('-', 'amt-line-bottom', true)}</tr>`;
-    
-    cfRows += `<tr><td class="desc bold" style="padding-top:12pt;">${isEN ? 'Net increase in cash and cash equivalents' : 'Kenaikan bersih dalam tunai dan setara tunai'}</td>${amtCell(fmtNum(res.bs.cash), '', true)}${amtCell('-')}</tr>`;
-    cfRows += `<tr><td class="desc">${isEN ? 'Cash and cash equivalents at beginning of year' : 'Tunai dan setara tunai pada awal tahun'}</td>${amtCell('-')}${amtCell('-')}</tr>`;
-    cfRows += `<tr><td class="desc bold">${isEN ? 'Cash and cash equivalents at end of year' : 'Tunai dan setara tunai pada akhir tahun'}</td>${amtCell(fmtNum(res.bs.cash), 'amt-line-double', true)}${amtCell('-', 'amt-line-double', true)}</tr>`;
-    
-    const cfPage = `
-<div class="page">
-  <div class="section-title">${L.socf}</div>
-  <div class="section-subtitle">${L.forYear} 31 DECEMBER ${currentYear}</div>
-  <table class="fs">${colgroup3cf}<tbody>${cfRows}</tbody></table>
-  <div class="integral-note">${L.integral}</div>
-</div>`;
-
-    // ========== PAGES 7-8: NOTES TO FINANCIAL STATEMENTS ==========
-    let notesHtml = `
-<div class="section-title">${L.notes}</div>
-<div class="section-subtitle">${L.forYear} 31 DECEMBER ${currentYear}</div>
-
-<div class="note-title">1. ${isEN ? 'GENERAL INFORMATION' : 'MAKLUMAT AM'}</div>
-<p class="note-text">${isEN ? 'Registration, domicile and principal activities: to be verified by the preparer.' : 'Pendaftaran, domisil dan aktiviti utama: untuk disahkan oleh penyedia.'}</p>
-<div class="note-title">2. ${isEN ? 'BASIS OF PREPARATION' : 'ASAS PENYEDIAAN'}</div>
-<p class="note-text"><strong>${draftReportLabel(isEN)}</strong></p>
-<p class="note-text">${isEN ? 'Selected reporting framework:' : 'Rangka kerja pelaporan dipilih:'} ${escapeHtml(stdName)}. ${isEN ? 'Compliance and disclosures have not been verified.' : 'Pematuhan dan pendedahan belum disahkan.'}</p>
-
-<div class="note-title">3. ${isEN ? 'PROPERTY, PLANT AND EQUIPMENT' : 'HARTANAH, LOJI DAN PERALATAN'}</div>
-${res.bs.ppe > 0 ? `
-<table class="noteTbl">
-  <colgroup><col style="width:50%"/><col style="width:16%"/><col style="width:17%"/><col style="width:17%"/></colgroup>
-  <tr>
-    <td></td>
-    <td class="amt hdr-border"><div>${isEN ? 'Cost' : 'Kos'}<br/>${L.rm}</div></td>
-    <td class="amt hdr-border"><div>${isEN ? 'Acc. Dep.' : 'Susut Nilai'}<br/>${L.rm}</div></td>
-    <td class="amt hdr-border"><div>NBV<br/>${L.rm}</div></td>
-  </tr>
-  <tr>
-    <td>${isEN ? 'Plant & equipment' : 'Loji & peralatan'}</td>
-    ${amtCell(fmtNum(res.bs.ppe_cost || res.bs.ppe))}
-    ${amtCell(fmtNum(res.bs.ppe_accDep || 0))}
-    ${amtCell(fmtNum(res.bs.ppe), 'amt-line-double')}
-  </tr>
-</table>
-` : `<p class="note-text">${isEN ? 'The Company does not have any property, plant and equipment.' : 'Syarikat tidak mempunyai sebarang hartanah, loji dan peralatan.'}</p>`}
-
-<div class="note-title">4. ${isEN ? 'SHARE CAPITAL' : 'MODAL SAHAM'}</div>
-<table class="noteTbl">
-  <colgroup><col style="width:70%"/><col style="width:30%"/></colgroup>
-  <tr>
-    <td>${isEN ? 'Issued and fully paid ordinary shares' : 'Saham biasa diterbitkan dan dibayar penuh'}</td>
-    ${amtCell(fmtNum(res.bs.cap), 'amt-line-double')}
-  </tr>
-</table>
-
-<div class="note-title">5. ${isEN ? 'REVENUE' : 'HASIL'}</div>
-<table class="noteTbl">
-  <colgroup><col style="width:70%"/><col style="width:30%"/></colgroup>
-  <tr>
-    <td>${isEN ? 'Revenue from contracts with customers' : 'Hasil daripada kontrak dengan pelanggan'}</td>
-    ${amtCell(fmtNum(res.is.rev), 'amt-line-double')}
-  </tr>
-</table>
-
-<div class="note-title">6. ${isEN ? 'ADMINISTRATIVE EXPENSES' : 'PERBELANJAAN PENTADBIRAN'}</div>
-<table class="noteTbl">
-  <colgroup><col style="width:70%"/><col style="width:30%"/></colgroup>
-  ${res.is.details?.SALARY > 0 ? `<tr><td>${isEN ? 'Staff costs' : 'Kos kakitangan'}</td>${amtCell(fmtNum(res.is.details.SALARY))}</tr>` : ''}
-  ${res.is.details?.RENT > 0 ? `<tr><td>${isEN ? 'Rental' : 'Sewa'}</td>${amtCell(fmtNum(res.is.details.RENT))}</tr>` : ''}
-  ${res.is.details?.UTILITIES > 0 ? `<tr><td>${isEN ? 'Utilities' : 'Utiliti'}</td>${amtCell(fmtNum(res.is.details.UTILITIES))}</tr>` : ''}
-  ${res.is.dep > 0 ? `<tr><td>${isEN ? 'Depreciation' : 'Susut nilai'}</td>${amtCell(fmtNum(res.is.dep))}</tr>` : ''}
-  ${res.is.details?.PROFESSIONAL_FEES > 0 ? `<tr><td>${isEN ? 'Professional fees' : 'Yuran profesional'}</td>${amtCell(fmtNum(res.is.details.PROFESSIONAL_FEES))}</tr>` : ''}
-  ${res.is.details?.MISCELLANEOUS > 0 ? `<tr><td>${isEN ? 'Other expenses' : 'Perbelanjaan lain'}</td>${amtCell(fmtNum(res.is.details.MISCELLANEOUS))}</tr>` : ''}
-  <tr><td class="bold">${isEN ? 'Total' : 'Jumlah'}</td>${amtCell(fmtNum(res.is.adm), 'amt-line-double', true)}</tr>
-</table>
-
-<div class="note-title">7. ${isEN ? 'TAXATION' : 'CUKAI'}</div>
-<table class="noteTbl">
-  <colgroup><col style="width:70%"/><col style="width:30%"/></colgroup>
-  <tr>
-    <td>${isEN ? 'Current tax expense' : 'Perbelanjaan cukai semasa'}</td>
-    ${amtCell(fmtNum(res.is.tax), 'amt-line-double')}
-  </tr>
-</table>
-<p class="note-text small">${isEN ? 'The tax expense is calculated based on the estimated chargeable income at the prevailing tax rate.' : 'Perbelanjaan cukai dikira berdasarkan anggaran pendapatan boleh dicukai pada kadar cukai semasa.'}</p>
-`;
-
-    const notesPage = `<div class="page">${notesHtml}</div>`;
-
-    // ========== COMBINE ALL PAGES ==========
-    const pages = [coverPage, tocPage, bsPage, isPage, eqPage, cfPage, notesPage];
-    const bodyHtml = pages[0] + pages.slice(1).map(p => `<br clear="all" class="w-pb"/>${p}`).join('');
-    
-    return wrapWordHtml({ title: `${coName} - ${isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN'} ${currentYear}`, bodyHtml });
+    const model = getStatutoryDraft(lang);
+    return model ? renderStatutoryDraftHtml(model, 'word') : null;
   };
-  
-  // ============================================
-  // DOWNLOAD HELPER FUNCTIONS (Reliable cross-browser)
-  // Must be defined before export functions that use them
-  // ============================================
-  
+
   // Generic blob download helper - with delayed revoke for Word
   const downloadBlob = (blob, filename) => {
     const url = URL.createObjectURL(blob);
@@ -5413,1384 +4163,6 @@ ${res.bs.ppe > 0 ? `
     }
   };
 
-  // Word export helper
-  const downloadWord = (html, filename) => {
-    const blob = new Blob([html], { type: 'application/msword;charset=utf-8' });
-    downloadBlob(blob, filename);
-  };
-
-  // ===================== FULL FS EXPORT PATCH (V8) =====================
-  // This section contains the improved Full FS generation system with:
-  // - Entity type templates (Enterprise, SdnBhd, Public)
-  // - Conditional note inclusion based on applicability
-  // - Improved BM translations
-  // - Real DOCX export using docx library
-  // - Direct PDF export using jsPDF
-  // - V8: Line styling only on amount columns
-  // - V8: Management Pack export
-  // ======================================================================
-
-  // Version constant (scoped to Word export function)
-  const APP_VERSION = 'ashcore V1.1';
-
-  // ===================== V8: LINE/BORDER HELPER SYSTEM =====================
-  // Lines on subtotals/totals should ONLY appear under amount columns,
-  // NOT under description or note columns.
-  // ========================================================================
-
-  // Line types for subtotals and totals
-  const LINE_TYPE = {
-    NONE: 'none',
-    TOP: 'top',           // Single line above (for subtotals)
-    BOTTOM: 'bottom',     // Single line below
-    DOUBLE_TOP: 'double-top',     // Double line above (for grand totals)
-    DOUBLE_BOTTOM: 'double-bottom' // Double line below
-  };
-
-  // Get inline border style for amount cells only
-  // Returns empty string for non-amount columns
-  const getAmtBorderStyle = (isAmtCol, lineType) => {
-    if (!isAmtCol || lineType === LINE_TYPE.NONE) return '';
-    const styles = {
-      [LINE_TYPE.TOP]: 'border-top: 1px solid #000;',
-      [LINE_TYPE.BOTTOM]: 'border-bottom: 1px solid #000;',
-      [LINE_TYPE.DOUBLE_TOP]: 'border-top: 2px solid #000;',
-      [LINE_TYPE.DOUBLE_BOTTOM]: 'border-bottom: 3px double #000;'
-    };
-    return styles[lineType] || '';
-  };
-
-  // Build a table row with proper line styling on amount columns only
-  // cols: array of column configs [{content, isAmt, bold, indent, align}]
-  // lineType: LINE_TYPE value to apply to amount columns
-  const buildFsTableRow = (cols, lineType = LINE_TYPE.NONE) => {
-    return '<tr>' + cols.map(col => {
-      const isAmt = col.isAmt === true;
-      const borderStyle = getAmtBorderStyle(isAmt, lineType);
-      const alignClass = isAmt ? 'right' : (col.align === 'center' ? 'center' : '');
-      const boldClass = col.bold ? ' bold' : '';
-      const indentStyle = col.indent ? ` padding-left: ${col.indent * 15}px;` : '';
-      const style = (borderStyle || indentStyle) ? ` style="${borderStyle}${indentStyle}"` : '';
-      return `<td class="${alignClass}${boldClass}"${style}>${col.content || ''}</td>`;
-    }).join('') + '</tr>';
-  };
-
-  // Shorthand for standard 4-column FS row: [desc, note, cy, py]
-  const fsRow4 = (desc, note, cy, py, opts = {}) => {
-    const { bold = false, indent = 0, line = LINE_TYPE.NONE } = opts;
-    return buildFsTableRow([
-      { content: desc, isAmt: false, bold, indent },
-      { content: note, isAmt: false, align: 'center' },
-      { content: cy, isAmt: true, bold },
-      { content: py, isAmt: true, bold }
-    ], line);
-  };
-
-  // Shorthand for 3-column CF row: [desc, cy, py]
-  const fsRow3 = (desc, cy, py, opts = {}) => {
-    const { bold = false, indent = 0, line = LINE_TYPE.NONE } = opts;
-    return buildFsTableRow([
-      { content: desc, isAmt: false, bold, indent },
-      { content: cy, isAmt: true, bold },
-      { content: py, isAmt: true, bold }
-    ], line);
-  };
-
-  // Shorthand for SOCE 4-column row: [desc, cap, retained, total] - all amounts except first
-  const soceRow4 = (desc, cap, ret, total, opts = {}) => {
-    const { bold = false, line = LINE_TYPE.NONE } = opts;
-    return buildFsTableRow([
-      { content: desc, isAmt: false, bold },
-      { content: cap, isAmt: true, bold },
-      { content: ret, isAmt: true, bold },
-      { content: total, isAmt: true, bold }
-    ], line);
-  };
-
-  // Shorthand for 2-column notes row: [desc, amount]
-  const noteRow2 = (desc, amt, opts = {}) => {
-    const { bold = false, line = LINE_TYPE.NONE } = opts;
-    return buildFsTableRow([
-      { content: desc, isAmt: false, bold },
-      { content: amt, isAmt: true, bold }
-    ], line);
-  };
-
-  // Enhanced Language Pack with formal Malaysian Financial Statement terminology
-  const FS_LANG = {
-    EN: {
-      // Cover & Headers
-      title: 'FINANCIAL STATEMENTS',
-      forYear: 'FOR THE FINANCIAL YEAR ENDED',
-      asAt: 'AS AT',
-      regNo: 'Registration No.',
-      incMalaysia: 'Incorporation to be verified',
-      contents: 'CONTENTS',
-      page: 'Page',
-      continued: 'continued',
-      
-      // Statements
-      sofp: 'STATEMENT OF FINANCIAL POSITION',
-      sopl: 'STATEMENT OF PROFIT OR LOSS AND OTHER COMPREHENSIVE INCOME',
-      soplSimple: 'STATEMENT OF PROFIT OR LOSS',
-      soce: 'STATEMENT OF CHANGES IN EQUITY',
-      socf: 'STATEMENT OF CASH FLOWS',
-      notes: 'NOTES TO THE FINANCIAL STATEMENTS',
-      statementByDirectors: 'STATEMENT BY DIRECTORS',
-      statutoryDeclaration: 'STATUTORY DECLARATION',
-      
-      // Income Statement Items
-      revenue: 'Revenue',
-      costOfSales: 'Cost of sales',
-      grossProfit: 'Gross profit',
-      otherIncome: 'Other income',
-      adminExp: 'Administrative expenses',
-      otherExp: 'Other expenses',
-      finCosts: 'Finance costs',
-      pbt: 'Profit before taxation',
-      tax: 'Taxation',
-      profitYear: 'Profit for the financial year',
-      lossYear: 'Loss for the financial year',
-      oci: 'Other comprehensive income for the year',
-      totalCI: 'Total comprehensive income for the year',
-      
-      // Balance Sheet Items
-      assets: 'ASSETS',
-      nca: 'Non-Current Assets',
-      ppe: 'Property, plant and equipment',
-      intangibles: 'Intangible assets',
-      investments: 'Investments',
-      ca: 'Current Assets',
-      inventories: 'Inventories',
-      tradeRec: 'Trade receivables',
-      otherRec: 'Other receivables, deposits and prepayments',
-      taxRecoverable: 'Tax recoverable',
-      cashBank: 'Cash and bank balances',
-      totalAssets: 'TOTAL ASSETS',
-      equityLiab: 'EQUITY AND LIABILITIES',
-      equity: 'Equity',
-      shareCap: 'Share capital',
-      retained: 'Retained earnings/(accumulated losses)',
-      totalEquity: 'Total Equity',
-      ownerCapital: 'Owner\'s capital',
-      drawings: 'Less: Drawings',
-      liabilities: 'Liabilities',
-      ncl: 'Non-Current Liabilities',
-      ltBorrowings: 'Long-term borrowings',
-      deferredTax: 'Deferred tax liabilities',
-      cl: 'Current Liabilities',
-      tradePay: 'Trade payables',
-      otherPay: 'Other payables and accruals',
-      stBorrowings: 'Short-term borrowings',
-      taxPayable: 'Tax payable',
-      totalLiab: 'Total Liabilities',
-      totalEL: 'TOTAL EQUITY AND LIABILITIES',
-      
-      // Cash Flow Items
-      cfOperating: 'Cash flows from operating activities',
-      cfInvesting: 'Cash flows from investing activities',
-      cfFinancing: 'Cash flows from financing activities',
-      netCashOps: 'Net cash from operating activities',
-      netCashInv: 'Net cash used in investing activities',
-      netCashFin: 'Net cash from/(used in) financing activities',
-      netIncrease: 'Net increase/(decrease) in cash and cash equivalents',
-      cashBF: 'Cash and cash equivalents at beginning of year',
-      cashCF: 'Cash and cash equivalents at end of year',
-      
-      // SOCE Items
-      balanceAt: 'Balance at',
-      profitForYear: 'Profit/(loss) for the year',
-      dividendsPaid: 'Dividends paid',
-      
-      // Notes
-      note: 'Note',
-      rm: 'RM',
-      total: 'Total',
-      notesIntegral: 'The accompanying notes form an integral part of these financial statements.',
-      basisOfPrep: 'BASIS OF PREPARATION',
-      basisText: 'Selected reporting framework (compliance not verified):',
-      summaryPolicies: 'SUMMARY OF SIGNIFICANT ACCOUNTING POLICIES',
-      revenueRecog: 'Revenue recognition',
-      ppePolicy: 'Property, plant and equipment',
-      inventoryPolicy: 'Inventories',
-      financialInstr: 'Financial instruments',
-      taxPolicy: 'Taxation',
-      
-      // Note Titles
-      notePPE: 'PROPERTY, PLANT AND EQUIPMENT',
-      noteInventory: 'INVENTORIES',
-      noteTradeRec: 'TRADE AND OTHER RECEIVABLES',
-      noteCash: 'CASH AND BANK BALANCES',
-      noteShareCap: 'SHARE CAPITAL',
-      noteOwnerCap: 'OWNER\'S CAPITAL',
-      noteTradePay: 'TRADE AND OTHER PAYABLES',
-      noteBorrowings: 'BORROWINGS',
-      noteRevenue: 'REVENUE',
-      noteExpenses: 'ADMINISTRATIVE EXPENSES',
-      noteCostOfSales: 'COST OF SALES',
-      noteFinCosts: 'FINANCE COSTS',
-      noteTax: 'TAXATION',
-      noteRelatedParty: 'RELATED PARTY DISCLOSURES',
-      noteContingent: 'CONTINGENT LIABILITIES',
-      noteCommitments: 'COMMITMENTS',
-      noteSubseqEvents: 'SUBSEQUENT EVENTS',
-      
-      // Common phrases
-      atCost: 'At cost',
-      lessAccDep: 'Less: Accumulated depreciation',
-      nbv: 'Net book value',
-      depCharge: 'Depreciation charge for the year',
-      tradingGoods: 'Trading goods / Finished goods',
-      cashInHand: 'Cash in hand',
-      cashAtBank: 'Cash at bank',
-      issuedPaid: 'Issued and fully paid:',
-      ordinaryShares: 'Ordinary shares',
-      saleOfGoods: 'Sale of goods',
-      renderingServices: 'Rendering of services',
-      noContingent: 'There were no contingent liabilities as at the end of the financial year.',
-      noCommitments: 'There were no capital commitments as at the end of the financial year.',
-      noSubseqEvents: 'There were no significant events occurring after the balance sheet date that require adjustments or disclosure in the financial statements.',
-    },
-    BM: {
-      // Cover & Headers
-      title: 'PENYATA KEWANGAN',
-      forYear: 'BAGI TAHUN KEWANGAN BERAKHIR',
-      asAt: 'PADA',
-      regNo: 'No. Pendaftaran',
-      incMalaysia: 'Pemerbadanan untuk disahkan',
-      contents: 'KANDUNGAN',
-      page: 'Muka Surat',
-      continued: 'sambungan',
-      
-      // Statements
-      sofp: 'PENYATA KEDUDUKAN KEWANGAN',
-      sopl: 'PENYATA UNTUNG RUGI DAN PENDAPATAN KOMPREHENSIF LAIN',
-      soplSimple: 'PENYATA UNTUNG RUGI',
-      soce: 'PENYATA PERUBAHAN EKUITI',
-      socf: 'PENYATA ALIRAN TUNAI',
-      notes: 'NOTA-NOTA KEPADA PENYATA KEWANGAN',
-      statementByDirectors: 'PENYATA OLEH PENGARAH',
-      statutoryDeclaration: 'AKUAN BERKANUN',
-      
-      // Income Statement Items
-      revenue: 'Hasil',
-      costOfSales: 'Kos jualan',
-      grossProfit: 'Untung kasar',
-      otherIncome: 'Pendapatan lain',
-      adminExp: 'Perbelanjaan pentadbiran',
-      otherExp: 'Perbelanjaan lain',
-      finCosts: 'Kos kewangan',
-      pbt: 'Untung sebelum cukai',
-      tax: 'Cukai',
-      profitYear: 'Untung bagi tahun kewangan',
-      lossYear: 'Rugi bagi tahun kewangan',
-      oci: 'Pendapatan komprehensif lain bagi tahun',
-      totalCI: 'Jumlah pendapatan komprehensif bagi tahun',
-      
-      // Balance Sheet Items
-      assets: 'ASET',
-      nca: 'Aset Bukan Semasa',
-      ppe: 'Hartanah, loji dan peralatan',
-      intangibles: 'Aset tak ketara',
-      investments: 'Pelaburan',
-      ca: 'Aset Semasa',
-      inventories: 'Inventori',
-      tradeRec: 'Penghutang perdagangan',
-      otherRec: 'Penghutang lain, deposit dan bayaran terdahulu',
-      taxRecoverable: 'Cukai boleh pulih',
-      cashBank: 'Tunai dan baki bank',
-      totalAssets: 'JUMLAH ASET',
-      equityLiab: 'EKUITI DAN LIABILITI',
-      equity: 'Ekuiti',
-      shareCap: 'Modal saham',
-      retained: 'Pendapatan tertahan/(kerugian terkumpul)',
-      totalEquity: 'Jumlah Ekuiti',
-      ownerCapital: 'Modal pemilik',
-      drawings: 'Tolak: Ambilan',
-      liabilities: 'Liabiliti',
-      ncl: 'Liabiliti Bukan Semasa',
-      ltBorrowings: 'Pinjaman jangka panjang',
-      deferredTax: 'Liabiliti cukai tertunda',
-      cl: 'Liabiliti Semasa',
-      tradePay: 'Pemiutang perdagangan',
-      otherPay: 'Pemiutang lain dan akruan',
-      stBorrowings: 'Pinjaman jangka pendek',
-      taxPayable: 'Cukai kena bayar',
-      totalLiab: 'Jumlah Liabiliti',
-      totalEL: 'JUMLAH EKUITI DAN LIABILITI',
-      
-      // Cash Flow Items
-      cfOperating: 'Aliran tunai daripada aktiviti operasi',
-      cfInvesting: 'Aliran tunai daripada aktiviti pelaburan',
-      cfFinancing: 'Aliran tunai daripada aktiviti pembiayaan',
-      netCashOps: 'Tunai bersih daripada aktiviti operasi',
-      netCashInv: 'Tunai bersih digunakan dalam aktiviti pelaburan',
-      netCashFin: 'Tunai bersih daripada/(digunakan dalam) aktiviti pembiayaan',
-      netIncrease: 'Kenaikan/(penurunan) bersih tunai dan kesetaraan tunai',
-      cashBF: 'Tunai dan kesetaraan tunai pada awal tahun',
-      cashCF: 'Tunai dan kesetaraan tunai pada akhir tahun',
-      
-      // SOCE Items
-      balanceAt: 'Baki pada',
-      profitForYear: 'Untung/(rugi) bagi tahun',
-      dividendsPaid: 'Dividen dibayar',
-      
-      // Notes
-      note: 'Nota',
-      rm: 'RM',
-      total: 'Jumlah',
-      notesIntegral: 'Nota-nota yang dilampirkan merupakan sebahagian yang tidak terpisahkan daripada penyata kewangan ini.',
-      basisOfPrep: 'ASAS PENYEDIAAN',
-      basisText: 'Rangka kerja pelaporan dipilih (pematuhan belum disahkan):',
-      summaryPolicies: 'RINGKASAN POLISI PERAKAUNAN YANG SIGNIFIKAN',
-      revenueRecog: 'Pengiktirafan hasil',
-      ppePolicy: 'Hartanah, loji dan peralatan',
-      inventoryPolicy: 'Inventori',
-      financialInstr: 'Instrumen kewangan',
-      taxPolicy: 'Percukaian',
-      
-      // Note Titles
-      notePPE: 'HARTANAH, LOJI DAN PERALATAN',
-      noteInventory: 'INVENTORI',
-      noteTradeRec: 'PENGHUTANG PERDAGANGAN DAN LAIN-LAIN',
-      noteCash: 'TUNAI DAN BAKI BANK',
-      noteShareCap: 'MODAL SAHAM',
-      noteOwnerCap: 'MODAL PEMILIK',
-      noteTradePay: 'PEMIUTANG PERDAGANGAN DAN LAIN-LAIN',
-      noteBorrowings: 'PINJAMAN',
-      noteRevenue: 'HASIL',
-      noteExpenses: 'PERBELANJAAN PENTADBIRAN',
-      noteCostOfSales: 'KOS JUALAN',
-      noteFinCosts: 'KOS KEWANGAN',
-      noteTax: 'PERCUKAIAN',
-      noteRelatedParty: 'PENDEDAHAN PIHAK BERKAITAN',
-      noteContingent: 'LIABILITI LUAR JANGKA',
-      noteCommitments: 'KOMITMEN',
-      noteSubseqEvents: 'PERISTIWA SELEPAS TARIKH PENYATA KEDUDUKAN KEWANGAN',
-      
-      // Common phrases
-      atCost: 'Pada kos',
-      lessAccDep: 'Tolak: Susut nilai terkumpul',
-      nbv: 'Nilai buku bersih',
-      depCharge: 'Caj susut nilai bagi tahun',
-      tradingGoods: 'Barang dagangan / Barang siap',
-      cashInHand: 'Tunai dalam tangan',
-      cashAtBank: 'Tunai di bank',
-      issuedPaid: 'Diterbitkan dan berbayar penuh:',
-      ordinaryShares: 'Saham biasa',
-      saleOfGoods: 'Jualan barangan',
-      renderingServices: 'Pemberian perkhidmatan',
-      noContingent: 'Tiada liabiliti luar jangka pada akhir tahun kewangan.',
-      noCommitments: 'Tiada komitmen modal pada akhir tahun kewangan.',
-      noSubseqEvents: 'Tiada peristiwa penting yang berlaku selepas tarikh penyata kedudukan kewangan yang memerlukan pelarasan atau pendedahan dalam penyata kewangan ini.',
-    }
-  };
-
-  // Translation helper - returns BM if exists, else EN fallback
-  const t = (key, lang = 'EN') => {
-    const pack = FS_LANG[lang] || FS_LANG.EN;
-    return pack[key] !== undefined ? pack[key] : (FS_LANG.EN[key] || key);
-  };
-
-  // Compute applicability flags for conditional note/section inclusion
-  const computeApplicability = (fsRes, entityType, inputs = {}) => {
-    if (!fsRes) return {};
-    
-    const threshold = 0.50; // RM 0.50 tolerance for rounding
-    const abs = Math.abs;
-    
-    return {
-      // Entity type flags
-      isEnterprise: entityType === 'ENTERPRISE',
-      isSdnBhd: entityType === 'SDN_BHD',
-      isPublic: entityType === 'BERHAD' || entityType === 'LLP',
-      
-      // Balance Sheet items
-      hasPPE: abs(fsRes.bs?.ppe || 0) > threshold || abs(fsRes.bs?.ppe_cost || 0) > threshold || (ppeRegister && ppeRegister.length > 0),
-      hasIntangibles: abs(fsRes.bs?.intangibles || 0) > threshold,
-      hasInvestments: abs(fsRes.bs?.investments || 0) > threshold,
-      hasInventory: abs(fsRes.bs?.inv || 0) > threshold,
-      hasTradeReceivables: abs(fsRes.bs?.tr || 0) > threshold,
-      hasOtherReceivables: abs(fsRes.bs?.or || 0) > threshold || abs(fsRes.bs?.prepaid || 0) > threshold || abs(fsRes.bs?.deposits || 0) > threshold,
-      hasCash: abs(fsRes.bs?.cash || 0) > threshold,
-      hasCashInHand: abs(fsRes.bs?.cashInHand || 0) > threshold,
-      
-      hasShareCapital: entityType !== 'ENTERPRISE' && abs(fsRes.bs?.cap || 0) > threshold,
-      hasRetainedEarnings: abs(fsRes.bs?.ret || 0) > threshold,
-      
-      hasTradePayables: abs(fsRes.bs?.tp || 0) > threshold,
-      hasOtherPayables: abs(fsRes.bs?.op || 0) > threshold,
-      hasSTBorrowings: abs(fsRes.bs?.borr || 0) > threshold,
-      hasLTBorrowings: abs(fsRes.bs?.ltBorr || 0) > threshold,
-      hasBorrowings: abs(fsRes.bs?.borr || 0) > threshold || abs(fsRes.bs?.ltBorr || 0) > threshold,
-      hasTaxPayable: abs(fsRes.bs?.taxPay || 0) > threshold,
-      hasDeferredTax: abs(fsRes.bs?.defTax || 0) > threshold,
-      
-      // Income Statement items
-      hasRevenue: abs(fsRes.is?.rev || 0) > threshold,
-      hasCostOfSales: abs(fsRes.is?.cos || 0) > threshold,
-      hasOtherIncome: abs(fsRes.is?.oi || 0) > threshold,
-      hasAdminExpenses: abs(fsRes.is?.adm || 0) > threshold,
-      hasOtherExpenses: abs(fsRes.is?.oe || 0) > threshold,
-      hasFinanceCosts: abs(fsRes.is?.fin || 0) > threshold,
-      hasDepreciation: abs(fsRes.is?.dep || 0) > threshold,
-      hasTaxExpense: abs(fsRes.is?.tax || 0) > threshold,
-      
-      // Cash Flow
-      hasCashFlow: fsRes.cf && (abs(fsRes.cf?.operating || 0) > threshold || abs(fsRes.cf?.investing || 0) > threshold || abs(fsRes.cf?.financing || 0) > threshold),
-      
-      // Subledger data
-      hasPPERegister: ppeRegister && ppeRegister.length > 0,
-      hasLoanRegister: shortTermBorrowings.length + longTermBorrowings.length > 0,
-      hasReceivablesRegister: tradeReceivables.length > 0,
-      hasPayablesRegister: tradePayables.length > 0,
-    };
-  };
-
-  // Build Full FS Model - structured document for rendering
-  const buildFullFSModel = ({ entityType, lang, company, fsRes, comparatives = {}, options = {} }) => {
-    if (!fsRes) return null;
-    
-    const L = FS_LANG[lang] || FS_LANG.EN;
-    const appl = computeApplicability(fsRes, entityType, {});
-    const isEnterprise = appl.isEnterprise;
-    const isSdnBhd = appl.isSdnBhd;
-    const isPublic = appl.isPublic;
-    
-    const fmtNum = (n) => {
-      if (n === undefined || n === null) return '-';
-      return Number(n).toLocaleString('en-MY', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-    };
-    
-    const fmtBracket = (n) => {
-      if (n === undefined || n === null) return '-';
-      return n < 0 ? '(' + fmtNum(Math.abs(n)) + ')' : fmtNum(n);
-    };
-
-    // Note numbering - dynamic based on included notes
-    let noteNum = 1;
-    const getNextNoteNum = () => noteNum++;
-    
-    // Build notes array with conditional inclusion
-    const buildNotes = () => {
-      const notes = [];
-      
-      // Note 1: Basis of Preparation (always included)
-      notes.push({
-        no: getNextNoteNum(),
-        id: 'basis',
-        title: L.basisOfPrep,
-        include: true,
-        content: {
-          type: 'text',
-          text: L.basisText + ' ' + (config?.fullStandard || 'Malaysian Private Entities Reporting Standard (MPERS)') + '.'
-        }
-      });
-      
-      // Note 2: Summary of Accounting Policies (always for SdnBhd/Public)
-      if (!isEnterprise) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'policies',
-          title: L.summaryPolicies,
-          include: true,
-          content: { type: 'policies' }
-        });
-      }
-      
-      // Note: PPE (if applicable)
-      if (appl.hasPPE) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'ppe',
-          title: L.notePPE,
-          include: true,
-          content: {
-            type: 'ppe',
-            cost: fsRes.bs.ppe_cost || 0,
-            accDep: fsRes.bs.ppe_accDep || 0,
-            nbv: fsRes.bs.ppe || 0,
-            currentDep: fsRes.is.dep || 0,
-            register: ppeRegister || []
-          }
-        });
-      }
-      
-      // Note: Inventories (if applicable)
-      if (appl.hasInventory) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'inventory',
-          title: L.noteInventory,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [{ label: L.tradingGoods, amount: fsRes.bs.inv }]
-          }
-        });
-      }
-      
-      // Note: Trade and Other Receivables (if applicable)
-      if (appl.hasTradeReceivables || appl.hasOtherReceivables) {
-        const rows = [];
-        if (appl.hasTradeReceivables) rows.push({ label: L.tradeRec, amount: fsRes.bs.tr });
-        if (fsRes.bs.or > 0) rows.push({ label: lang === 'BM' ? 'Penghutang lain' : 'Other receivables', amount: fsRes.bs.or });
-        if (fsRes.bs.prepaid > 0) rows.push({ label: lang === 'BM' ? 'Bayaran terdahulu' : 'Prepayments', amount: fsRes.bs.prepaid });
-        if (fsRes.bs.deposits > 0) rows.push({ label: lang === 'BM' ? 'Deposit' : 'Deposits', amount: fsRes.bs.deposits });
-        
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'receivables',
-          title: L.noteTradeRec,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: rows,
-            showTotal: rows.length > 1,
-            total: (fsRes.bs.tr || 0) + (fsRes.bs.or || 0) + (fsRes.bs.prepaid || 0) + (fsRes.bs.deposits || 0)
-          }
-        });
-      }
-      
-      // Note: Cash and Bank (always if has cash)
-      if (appl.hasCash) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'cash',
-          title: L.noteCash,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [
-              { label: L.cashInHand, amount: fsRes.bs.cashInHand || 0 },
-              { label: L.cashAtBank, amount: fsRes.bs.cash - (fsRes.bs.cashInHand || 0) }
-            ],
-            showTotal: true,
-            total: fsRes.bs.cash
-          }
-        });
-      }
-      
-      // Note: Share Capital (SdnBhd/Public only)
-      if (!isEnterprise && appl.hasShareCapital) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'sharecapital',
-          title: L.noteShareCap,
-          include: true,
-          content: {
-            type: 'sharecapital',
-            amount: fsRes.bs.cap
-          }
-        });
-      }
-      
-      // Note: Owner's Capital (Enterprise only)
-      if (isEnterprise) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'ownercapital',
-          title: L.noteOwnerCap,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [
-              { label: L.ownerCapital, amount: fsRes.bs.cap || 0 },
-              { label: L.drawings, amount: -(fsRes.bs.drawings || 0) }
-            ],
-            showTotal: true,
-            total: (fsRes.bs.cap || 0) - (fsRes.bs.drawings || 0)
-          }
-        });
-      }
-      
-      // Note: Trade and Other Payables
-      if (appl.hasTradePayables || appl.hasOtherPayables) {
-        const rows = [];
-        if (appl.hasTradePayables) rows.push({ label: L.tradePay, amount: fsRes.bs.tp });
-        if (appl.hasOtherPayables) rows.push({ label: L.otherPay, amount: fsRes.bs.op });
-        
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'payables',
-          title: L.noteTradePay,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: rows,
-            showTotal: rows.length > 1,
-            total: (fsRes.bs.tp || 0) + (fsRes.bs.op || 0)
-          }
-        });
-      }
-      
-      // Note: Borrowings (if applicable)
-      if (appl.hasBorrowings) {
-        const rows = [];
-        if (appl.hasSTBorrowings) rows.push({ label: L.stBorrowings, amount: fsRes.bs.borr });
-        if (appl.hasLTBorrowings) rows.push({ label: L.ltBorrowings, amount: fsRes.bs.ltBorr });
-        
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'borrowings',
-          title: L.noteBorrowings,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: rows,
-            showTotal: rows.length > 1,
-            total: (fsRes.bs.borr || 0) + (fsRes.bs.ltBorr || 0)
-          }
-        });
-      }
-      
-      // Note: Revenue
-      if (appl.hasRevenue) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'revenue',
-          title: L.noteRevenue,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [{ label: L.saleOfGoods, amount: fsRes.is.rev }]
-          }
-        });
-      }
-      
-      // Note: Cost of Sales (if applicable)
-      if (appl.hasCostOfSales) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'costOfSales',
-          title: L.noteCostOfSales,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [
-              { label: lang === 'BM' ? 'Belian' : 'Purchases', amount: fsRes.is.details?.PURCHASE || fsRes.is.cos }
-            ]
-          }
-        });
-      }
-      
-      // Note: Administrative Expenses
-      if (appl.hasAdminExpenses) {
-        const expRows = [];
-        // Add main expense categories from details
-        const expenseKeys = ['SALARY', 'RENT', 'UTILITIES', 'DEPRECIATION', 'OFFICE_SUPPLIES', 'PROFESSIONAL_FEES', 'MARKETING', 'TRANSPORT', 'ENTERTAINMENT', 'INSURANCE', 'REPAIRS', 'COMMUNICATION'];
-        expenseKeys.forEach(key => {
-          if (fsRes.is.details?.[key] > 0) {
-            const labels = {
-              SALARY: lang === 'BM' ? 'Gaji dan upah' : 'Salaries and wages',
-              RENT: lang === 'BM' ? 'Sewa' : 'Rental',
-              UTILITIES: lang === 'BM' ? 'Utiliti' : 'Utilities',
-              DEPRECIATION: lang === 'BM' ? 'Susut nilai' : 'Depreciation',
-              OFFICE_SUPPLIES: lang === 'BM' ? 'Bekalan pejabat' : 'Office supplies',
-              PROFESSIONAL_FEES: lang === 'BM' ? 'Yuran profesional' : 'Professional fees',
-              MARKETING: lang === 'BM' ? 'Pemasaran dan pengiklanan' : 'Marketing and advertising',
-              TRANSPORT: lang === 'BM' ? 'Pengangkutan' : 'Transport',
-              ENTERTAINMENT: lang === 'BM' ? 'Keraian' : 'Entertainment',
-              INSURANCE: lang === 'BM' ? 'Insurans' : 'Insurance',
-              REPAIRS: lang === 'BM' ? 'Pembaikan dan penyelenggaraan' : 'Repairs and maintenance',
-              COMMUNICATION: lang === 'BM' ? 'Komunikasi' : 'Communication'
-            };
-            expRows.push({ label: labels[key] || key, amount: fsRes.is.details[key] });
-          }
-        });
-        
-        // If no details, just show total
-        if (expRows.length === 0) {
-          expRows.push({ label: L.adminExp, amount: fsRes.is.adm });
-        }
-        
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'expenses',
-          title: L.noteExpenses,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: expRows,
-            showTotal: expRows.length > 1,
-            total: fsRes.is.adm
-          }
-        });
-      }
-      
-      // Note: Finance Costs (if applicable)
-      if (appl.hasFinanceCosts) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'fincosts',
-          title: L.noteFinCosts,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [{ label: lang === 'BM' ? 'Faedah atas pinjaman' : 'Interest on borrowings', amount: fsRes.is.fin }]
-          }
-        });
-      }
-      
-      // Note: Taxation (if applicable)
-      if (appl.hasTaxExpense || appl.hasTaxPayable) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'tax',
-          title: L.noteTax,
-          include: true,
-          content: {
-            type: 'simple',
-            rows: [
-              { label: lang === 'BM' ? 'Cukai semasa' : 'Current tax', amount: fsRes.is.tax }
-            ]
-          }
-        });
-      }
-      
-      // Note: Related Party (SdnBhd/Public only)
-      if (!isEnterprise) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'relatedparty',
-          title: L.noteRelatedParty,
-          include: true,
-          content: {
-            type: 'relatedparty',
-            // V10: Use actual DIRECTOR_FEE classification, not fake percentage
-            directorFees: fsRes.is.details?.DIRECTOR_FEE || 0
-          }
-        });
-      }
-      
-      // Note: Contingent Liabilities (SdnBhd/Public placeholder)
-      if (!isEnterprise) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'contingent',
-          title: L.noteContingent,
-          include: true,
-          content: {
-            type: 'text',
-            text: L.noContingent
-          }
-        });
-      }
-      
-      // Note: Commitments (SdnBhd/Public placeholder)
-      if (!isEnterprise) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'commitments',
-          title: L.noteCommitments,
-          include: true,
-          content: {
-            type: 'text',
-            text: L.noCommitments
-          }
-        });
-      }
-      
-      // Note: Subsequent Events (SdnBhd/Public placeholder)
-      if (!isEnterprise) {
-        notes.push({
-          no: getNextNoteNum(),
-          id: 'subsequent',
-          title: L.noteSubseqEvents,
-          include: true,
-          content: {
-            type: 'text',
-            text: L.noSubseqEvents
-          }
-        });
-      }
-      
-      return notes.filter(n => n.include);
-    };
-
-    const notes = buildNotes();
-    const lastNotePage = 7 + Math.ceil(notes.length / 3);
-    
-    return {
-      meta: {
-        entityType,
-        lang,
-        companyName: company.name || companyName,
-        companyRegNo: company.regNo || companyRegNo,
-        accountingStandard: config?.fullStandard || 'Malaysian Private Entities Reporting Standard (MPERS)',
-        currentYear,
-        priorYear: currentYear - 1,
-        fyeDate: financialYearEnd,
-        fyeDisplay: (() => {
-          const [m, d] = (financialYearEnd || '12-31').split('-');
-          const months = ['', 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-          const monthsBM = ['', 'Januari', 'Februari', 'Mac', 'April', 'Mei', 'Jun', 'Julai', 'Ogos', 'September', 'Oktober', 'November', 'Disember'];
-          const monthArr = lang === 'BM' ? monthsBM : months;
-          return d + ' ' + monthArr[parseInt(m)] + ' ' + currentYear;
-        })()
-      },
-      applicability: appl,
-      labels: L,
-      helpers: { fmtNum, fmtBracket },
-      toc: [
-        { title: L.sofp, page: 3, include: true },
-        { title: isEnterprise ? L.soplSimple : L.sopl, page: 4, include: true },
-        { title: L.soce, page: 5, include: !isEnterprise },
-        { title: L.socf, page: 6, include: appl.hasCashFlow || !isEnterprise },
-        { title: L.notes, page: '7 - ' + lastNotePage, include: true }
-      ].filter(item => item.include),
-      sections: {
-        cover: { include: true },
-        toc: { include: true },
-        sofp: {
-          include: true,
-          title: L.sofp,
-          data: fsRes.bs
-        },
-        sopl: {
-          include: true,
-          title: isEnterprise ? L.soplSimple : L.sopl,
-          data: fsRes.is,
-          showOCI: !isEnterprise
-        },
-        soce: {
-          include: !isEnterprise,
-          title: L.soce,
-          data: {
-            openingRE: fsRes.bs.ret - fsRes.bs.cyp,
-            profit: fsRes.bs.cyp,
-            closingRE: fsRes.bs.ret,
-            shareCap: fsRes.bs.cap
-          }
-        },
-        socf: {
-          include: appl.hasCashFlow || !isEnterprise,
-          title: L.socf,
-          data: fsRes.cf
-        },
-        notes: {
-          include: true,
-          title: L.notes,
-          items: notes
-        }
-      },
-      includedNotes: notes.map(n => ({ no: n.no, title: n.title, id: n.id }))
-    };
-  };
-
-  // Render Full FS Model to HTML
-  const renderFullFSHtml = (model) => {
-    if (!model) return '';
-    
-    const { meta, labels: L, helpers, sections, toc, applicability: appl } = model;
-    const { fmtNum, fmtBracket } = helpers;
-    const isEnterprise = appl.isEnterprise;
-    const lang = meta.lang || 'EN';
-    
-    // V8: CSS Styles - borders applied via inline styles on amount cells only
-    const styles = `
-      @page { size: A4; margin: 2cm; }
-      @media print { .page { page-break-after: always; } .page:last-child { page-break-after: avoid; } }
-      * { box-sizing: border-box; }
-      body { font-family: "Times New Roman", Times, serif; font-size: 11pt; line-height: 1.5; color: #000; max-width: 210mm; margin: 0 auto; padding: 20px; }
-      .page { page-break-after: always; page-break-inside: avoid; padding-bottom: 20px; margin-bottom: 20px; min-height: 270mm; }
-      .page:last-child { page-break-after: avoid; }
-      .header { text-align: center; margin-bottom: 25px; }
-      .header h1 { font-size: 14pt; font-weight: bold; margin: 0 0 5px 0; text-transform: uppercase; }
-      .header h2 { font-size: 12pt; font-weight: bold; margin: 0 0 5px 0; text-transform: uppercase; }
-      .section-title { font-size: 11pt; font-weight: bold; text-transform: uppercase; margin: 20px 0 10px 0; }
-      .subsection { font-size: 11pt; font-weight: bold; margin: 15px 0 8px 0; }
-      table { width: 100%; border-collapse: collapse; margin: 10px 0; }
-      table.fs th, table.fs td { padding: 4px 8px; text-align: left; vertical-align: top; font-size: 10pt; }
-      .right { text-align: right; }
-      .center { text-align: center; }
-      .bold { font-weight: bold; }
-      .indent { padding-left: 15px; }
-      .indent2 { padding-left: 30px; }
-      .note-text { font-size: 10pt; margin: 8px 0; text-align: justify; line-height: 1.6; }
-      .note-table th, .note-table td { border: 1px solid #000; padding: 4px 6px; font-size: 9pt; }
-      .note-table th { background: #f5f5f5; font-weight: bold; }
-      .toc-item { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px dotted #ccc; }
-      .company-header { text-align: right; font-size: 9pt; margin-bottom: 10px; color: #666; }
-      .integral-note { font-size: 9pt; font-style: italic; margin-top: 20px; text-align: center; }
-      .version-footer { font-size: 8pt; color: #999; text-align: center; margin-top: 30px; }
-    `;
-    
-    let html = `<!DOCTYPE html><html lang="${lang === 'BM' ? 'ms' : 'en'}"><head><meta charset="UTF-8"><title>${meta.companyName} - ${L.title} ${meta.currentYear}</title><style>${styles}</style></head><body>`;
-    
-    // Cover Page with version
-    html += `<div class="page" style="display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;">
-      <div style="margin-bottom:80px;">
-        <h1 style="font-size:22pt;margin-bottom:15px;letter-spacing:1px;">${meta.companyName.toUpperCase()}</h1>
-        <p style="font-size:11pt;">(${L.regNo}: ${meta.companyRegNo})</p>
-        <p style="font-size:10pt;margin-top:3px;">(${L.incMalaysia})</p>
-      </div>
-      <div style="margin-bottom:80px;">
-        <h2 style="font-size:18pt;font-weight:bold;letter-spacing:2px;">${L.title}</h2>
-        <p style="font-weight:700;">${draftReportLabel(lang !== 'BM')}</p>
-        <p style="font-size:12pt;margin-top:25px;">${L.forYear}</p>
-        <p style="font-size:14pt;font-weight:bold;margin-top:5px;">${meta.fyeDisplay.toUpperCase()}</p>
-      </div>
-      <div style="margin-top:60px;">
-        <p style="font-size:10pt;font-style:italic;">${meta.accountingStandard}</p>
-        <p class="version-footer">Generated by ashcore Management Account Automation ${APP_VERSION}</p>
-      </div>
-    </div>`;
-    
-    // Contents Page
-    html += `<div class="page">
-      <div class="header"><h1>${meta.companyName.toUpperCase()}</h1></div>
-      <h2 style="text-align:center;margin-bottom:30px;">${L.contents}</h2>
-      <div style="max-width:400px;margin:0 auto;">
-        ${toc.map(item => `<div class="toc-item"><span>${item.title}</span><span>${item.page}</span></div>`).join('')}
-      </div>
-    </div>`;
-    
-    // Statement of Financial Position (Balance Sheet)
-    if (sections.sofp.include) {
-      const bs = sections.sofp.data;
-      html += `<div class="page">
-        <div class="company-header">${meta.companyName.toUpperCase()} (${meta.companyRegNo})</div>
-        <div class="header"><h2>${L.sofp}</h2><p>${L.asAt} ${meta.fyeDisplay.toUpperCase()}</p></div>
-        <table class="fs">
-          <thead><tr><th style="width:55%"></th><th class="center" style="width:10%">${L.note}</th><th class="right" style="width:17%">${meta.currentYear}<br>${L.rm}</th><th class="right" style="width:18%">${meta.priorYear}<br>${L.rm}</th></tr></thead>
-          <tbody>
-            ${fsRow4(L.assets, '', '', '', { bold: true })}
-            ${fsRow4(L.nca, '', '', '', { bold: true })}
-            ${appl.hasPPE ? fsRow4(L.ppe, sections.notes.items.find(n=>n.id==='ppe')?.no||'', fmtNum(bs.ppe), fmtNum(bs.py_ppe||0), { indent: 1 }) : ''}
-            ${appl.hasIntangibles ? fsRow4(L.intangibles, '', fmtNum(bs.intangibles), '-', { indent: 1 }) : ''}
-            ${fsRow4('', '', fmtNum(bs.totNCA || bs.ppe || 0), fmtNum(bs.py_totNCA||0), { bold: true, line: LINE_TYPE.TOP })}
-            ${fsRow4(L.ca, '', '', '', { bold: true })}
-            ${appl.hasInventory ? fsRow4(L.inventories, sections.notes.items.find(n=>n.id==='inventory')?.no||'', fmtNum(bs.inv), fmtNum(bs.py_inv||0), { indent: 1 }) : ''}
-            ${appl.hasTradeReceivables || appl.hasOtherReceivables ? fsRow4(L.tradeRec, sections.notes.items.find(n=>n.id==='receivables')?.no||'', fmtNum((bs.tr||0)+(bs.or||0)), fmtNum((bs.py_tr||0)+(bs.py_or||0)), { indent: 1 }) : ''}
-            ${appl.hasCash ? fsRow4(L.cashBank, sections.notes.items.find(n=>n.id==='cash')?.no||'', fmtNum(bs.cash), fmtNum(bs.py_cash||0), { indent: 1 }) : ''}
-            ${fsRow4('', '', fmtNum(bs.totCA), fmtNum(bs.py_totCA||0), { bold: true, line: LINE_TYPE.TOP })}
-            ${fsRow4(L.totalAssets, '', fmtNum(bs.totA), fmtNum(bs.py_totA||0), { bold: true, line: LINE_TYPE.DOUBLE_TOP })}
-            <tr><td colspan="4" style="height:15px;"></td></tr>
-            ${fsRow4(L.equityLiab, '', '', '', { bold: true })}
-            ${fsRow4(L.equity, '', '', '', { bold: true })}
-            ${!isEnterprise && appl.hasShareCapital ? fsRow4(L.shareCap, sections.notes.items.find(n=>n.id==='sharecapital')?.no||'', fmtNum(bs.cap), fmtNum(bs.py_cap||0), { indent: 1 }) : ''}
-            ${isEnterprise ? fsRow4(L.ownerCapital, sections.notes.items.find(n=>n.id==='ownercapital')?.no||'', fmtNum(bs.cap), fmtNum(bs.py_cap||0), { indent: 1 }) : ''}
-            ${fsRow4(L.retained, '', fmtNum(bs.ret), fmtNum(bs.py_ret||0), { indent: 1 })}
-            ${fsRow4('', '', fmtNum(bs.totE), fmtNum(bs.py_totE||0), { bold: true, line: LINE_TYPE.TOP })}
-            ${fsRow4(L.liabilities, '', '', '', { bold: true })}
-            ${appl.hasLTBorrowings || appl.hasDeferredTax ? fsRow4(L.ncl, '', '', '', { bold: true }) : ''}
-            ${appl.hasLTBorrowings ? fsRow4(L.ltBorrowings, '', fmtNum(bs.ltBorr), fmtNum(bs.py_ltBorr||0), { indent: 1 }) : ''}
-            ${fsRow4(L.cl, '', '', '', { bold: true })}
-            ${appl.hasTradePayables || appl.hasOtherPayables ? fsRow4(L.tradePay, sections.notes.items.find(n=>n.id==='payables')?.no||'', fmtNum((bs.tp||0)+(bs.op||0)), fmtNum((bs.py_tp||0)+(bs.py_op||0)), { indent: 1 }) : ''}
-            ${appl.hasSTBorrowings ? fsRow4(L.stBorrowings, sections.notes.items.find(n=>n.id==='borrowings')?.no||'', fmtNum(bs.borr), fmtNum(bs.py_borr||0), { indent: 1 }) : ''}
-            ${appl.hasTaxPayable ? fsRow4(L.taxPayable, '', fmtNum(bs.taxPay), fmtNum(bs.py_taxPay||0), { indent: 1 }) : ''}
-            ${fsRow4('', '', fmtNum(bs.totL), fmtNum(bs.py_totL||0), { bold: true, line: LINE_TYPE.TOP })}
-            ${fsRow4(L.totalEL, '', fmtNum(bs.totE + bs.totL), fmtNum((bs.py_totE||0)+(bs.py_totL||0)), { bold: true, line: LINE_TYPE.DOUBLE_TOP })}
-          </tbody>
-        </table>
-        <p class="integral-note">${L.notesIntegral}</p>
-      </div>`;
-    }
-    
-    // Statement of Profit or Loss
-    if (sections.sopl.include) {
-      const is = sections.sopl.data;
-      html += `<div class="page">
-        <div class="company-header">${meta.companyName.toUpperCase()} (${meta.companyRegNo})</div>
-        <div class="header"><h2>${sections.sopl.title}</h2><p>${L.forYear} ${meta.fyeDisplay.toUpperCase()}</p></div>
-        <table class="fs">
-          <thead><tr><th style="width:55%"></th><th class="center" style="width:10%">${L.note}</th><th class="right" style="width:17%">${meta.currentYear}<br>${L.rm}</th><th class="right" style="width:18%">${meta.priorYear}<br>${L.rm}</th></tr></thead>
-          <tbody>
-            ${fsRow4(L.revenue, sections.notes.items.find(n=>n.id==='revenue')?.no||'', fmtNum(is.rev), fmtNum(is.py_rev||0))}
-            ${fsRow4(L.costOfSales, sections.notes.items.find(n=>n.id==='costOfSales')?.no||'', '('+fmtNum(is.cos)+')', '('+fmtNum(is.py_cos||0)+')')}
-            ${fsRow4(L.grossProfit, '', fmtNum(is.gp), fmtNum(is.py_gp||0), { bold: true, line: LINE_TYPE.TOP })}
-            ${appl.hasOtherIncome ? fsRow4(L.otherIncome, '', fmtNum(is.oi), fmtNum(is.py_oi||0)) : ''}
-            ${fsRow4(L.adminExp, sections.notes.items.find(n=>n.id==='expenses')?.no||'', '('+fmtNum(is.adm)+')', '('+fmtNum(is.py_adm||0)+')')}
-            ${appl.hasOtherExpenses ? fsRow4(L.otherExp, '', '('+fmtNum(is.oe)+')', '('+fmtNum(is.py_oe||0)+')') : ''}
-            ${appl.hasFinanceCosts ? fsRow4(L.finCosts, sections.notes.items.find(n=>n.id==='fincosts')?.no||'', '('+fmtNum(is.fin)+')', '('+fmtNum(is.py_fin||0)+')') : ''}
-            ${fsRow4(L.pbt, '', fmtNum(is.pbt), fmtNum(is.py_pbt||0), { bold: true, line: LINE_TYPE.TOP })}
-            ${fsRow4(L.tax, sections.notes.items.find(n=>n.id==='tax')?.no||'', is.tax > 0 ? '('+fmtNum(is.tax)+')' : '-', (is.py_tax||0) > 0 ? '('+fmtNum(is.py_tax)+')' : '-')}
-            ${fsRow4(is.np >= 0 ? L.profitYear : L.lossYear, '', fmtNum(is.np), fmtNum(is.py_np||0), { bold: true, line: LINE_TYPE.DOUBLE_TOP })}
-            ${sections.sopl.showOCI ? `
-            <tr><td colspan="4" style="height:10px;"></td></tr>
-            ${fsRow4(L.oci, '', '-', '-')}
-            ${fsRow4(L.totalCI, '', fmtNum(is.np), fmtNum(is.py_np||0), { bold: true, line: LINE_TYPE.DOUBLE_TOP })}
-            ` : ''}
-          </tbody>
-        </table>
-        <p class="integral-note">${L.notesIntegral}</p>
-      </div>`;
-    }
-    
-    // Statement of Changes in Equity (SdnBhd/Public only)
-    if (sections.soce.include) {
-      const soce = sections.soce.data;
-      html += `<div class="page">
-        <div class="company-header">${meta.companyName.toUpperCase()} (${meta.companyRegNo})</div>
-        <div class="header"><h2>${L.soce}</h2><p>${L.forYear} ${meta.fyeDisplay.toUpperCase()}</p></div>
-        <table class="fs" style="margin-top:30px;">
-          <thead><tr><th style="width:40%"></th><th class="right" style="width:20%">${L.shareCap}<br>${L.rm}</th><th class="right" style="width:20%">${L.retained}<br>${L.rm}</th><th class="right" style="width:20%">${L.total}<br>${L.rm}</th></tr></thead>
-          <tbody>
-            ${soceRow4(L.balanceAt + ' 1.1.' + meta.priorYear, fmtNum(soce.shareCap), fmtNum(soce.openingRE - (soce.py_profit||0)), fmtNum(soce.shareCap + soce.openingRE - (soce.py_profit||0)))}
-            ${soceRow4(L.profitForYear, '-', fmtNum(soce.py_profit||0), fmtNum(soce.py_profit||0))}
-            ${soceRow4(L.balanceAt + ' 31.12.' + meta.priorYear, fmtNum(soce.shareCap), fmtNum(soce.openingRE), fmtNum(soce.shareCap + soce.openingRE), { line: LINE_TYPE.TOP })}
-            ${soceRow4(L.profitForYear, '-', fmtNum(soce.profit), fmtNum(soce.profit))}
-            ${soceRow4(L.balanceAt + ' 31.12.' + meta.currentYear, fmtNum(soce.shareCap), fmtNum(soce.closingRE), fmtNum(soce.shareCap + soce.closingRE), { bold: true, line: LINE_TYPE.DOUBLE_TOP })}
-          </tbody>
-        </table>
-        <p class="integral-note">${L.notesIntegral}</p>
-      </div>`;
-    }
-    
-    // Statement of Cash Flows
-    if (sections.socf.include && sections.socf.data) {
-      const cf = sections.socf.data;
-      html += `<div class="page">
-        <div class="company-header">${meta.companyName.toUpperCase()} (${meta.companyRegNo})</div>
-        <div class="header"><h2>${L.socf}</h2><p>${L.forYear} ${meta.fyeDisplay.toUpperCase()}</p></div>
-        <table class="fs">
-          <thead><tr><th style="width:70%"></th><th class="right" style="width:15%">${meta.currentYear}<br>${L.rm}</th><th class="right" style="width:15%">${meta.priorYear}<br>${L.rm}</th></tr></thead>
-          <tbody>
-            ${fsRow3(L.cfOperating, '', '', { bold: true })}
-            ${fsRow3(L.pbt, fmtNum(cf.pbt || res.is.pbt), fmtNum(cf.py_pbt||0), { indent: 1 })}
-            ${fsRow3(lang === 'BM' ? 'Pelarasan untuk:' : 'Adjustments for:', '', '', { indent: 1 })}
-            ${fsRow3(L.ppe.split(',')[0] + (lang === 'BM' ? ' - susut nilai' : ' - depreciation'), fmtNum(cf.depreciation || res.is.dep), fmtNum(cf.py_dep||0), { indent: 2 })}
-            ${appl.hasFinanceCosts ? fsRow3(L.finCosts, fmtNum(cf.interest || res.is.fin), fmtNum(cf.py_fin||0), { indent: 2 }) : ''}
-            ${fsRow3(lang === 'BM' ? 'Tunai operasi sebelum perubahan modal kerja' : 'Operating cash before working capital changes', fmtNum(cf.opCashBefore || (res.is.pbt + (res.is.dep||0) + (res.is.fin||0))), '-', { indent: 1, line: LINE_TYPE.TOP })}
-            ${fsRow3(lang === 'BM' ? 'Perubahan dalam inventori' : 'Change in inventories', fmtBracket(cf.invChange||0), '-', { indent: 1 })}
-            ${fsRow3(lang === 'BM' ? 'Perubahan dalam penghutang' : 'Change in receivables', fmtBracket(cf.recChange||0), '-', { indent: 1 })}
-            ${fsRow3(lang === 'BM' ? 'Perubahan dalam pemiutang' : 'Change in payables', fmtBracket(cf.payChange||0), '-', { indent: 1 })}
-            ${fsRow3(lang === 'BM' ? 'Cukai dibayar' : 'Tax paid', fmtBracket(cf.taxPaid||0), '-', { indent: 1 })}
-            ${fsRow3(L.netCashOps, fmtNum(cf.operating||0), fmtNum(cf.py_operating||0), { bold: true, line: LINE_TYPE.TOP })}
-            <tr><td colspan="3" style="height:10px;"></td></tr>
-            ${fsRow3(L.cfInvesting, '', '', { bold: true })}
-            ${fsRow3(lang === 'BM' ? 'Pembelian hartanah, loji dan peralatan' : 'Purchase of property, plant and equipment', fmtBracket(cf.ppeAcq||0), '-', { indent: 1 })}
-            ${fsRow3(L.netCashInv, fmtBracket(cf.investing||0), fmtNum(cf.py_investing||0), { bold: true, line: LINE_TYPE.TOP })}
-            <tr><td colspan="3" style="height:10px;"></td></tr>
-            ${fsRow3(L.cfFinancing, '', '', { bold: true })}
-            ${appl.hasBorrowings ? fsRow3(lang === 'BM' ? 'Bayaran balik pinjaman' : 'Repayment of borrowings', fmtBracket(cf.loanRepay||0), '-', { indent: 1 }) : ''}
-            ${appl.hasFinanceCosts ? fsRow3(lang === 'BM' ? 'Faedah dibayar' : 'Interest paid', fmtBracket(cf.interestPaid || res.is.fin), '-', { indent: 1 }) : ''}
-            ${fsRow3(L.netCashFin, fmtBracket(cf.financing||0), fmtNum(cf.py_financing||0), { bold: true, line: LINE_TYPE.TOP })}
-            <tr><td colspan="3" style="height:10px;"></td></tr>
-            ${fsRow3(L.netIncrease, fmtNum((cf.operating||0)+(cf.investing||0)+(cf.financing||0)), '-', { bold: true, line: LINE_TYPE.TOP })}
-            ${fsRow3(L.cashBF, fmtNum(cf.cashBF || res.bs.py_cash || 0), '-')}
-            ${fsRow3(L.cashCF, fmtNum(cf.cashCF || res.bs.cash), fmtNum(cf.py_cashCF||0), { bold: true, line: LINE_TYPE.DOUBLE_TOP })}
-          </tbody>
-        </table>
-        <p class="integral-note">${L.notesIntegral}</p>
-      </div>`;
-    }
-    
-    // Notes to the Financial Statements
-    if (sections.notes.include) {
-      const notes = sections.notes.items;
-      let notesHtml = '';
-      let noteIdx = 0;
-      
-      // Group notes into pages (roughly 3 notes per page)
-      while (noteIdx < notes.length) {
-        notesHtml += `<div class="page">
-          <div class="company-header">${meta.companyName.toUpperCase()} (${meta.companyRegNo})</div>
-          <div class="header"><h2>${L.notes}${noteIdx > 0 ? ' (' + L.continued + ')' : ''}</h2></div>`;
-        
-        // Add 2-3 notes per page
-        const notesOnPage = Math.min(3, notes.length - noteIdx);
-        for (let i = 0; i < notesOnPage && noteIdx < notes.length; i++, noteIdx++) {
-          const note = notes[noteIdx];
-          notesHtml += `<div class="section-title">${note.no}. ${note.title}</div>`;
-          
-          // Render note content based on type
-          if (note.content.type === 'text') {
-            notesHtml += `<p class="note-text">${note.content.text}</p>`;
-          } else if (note.content.type === 'simple') {
-            notesHtml += `<table class="fs"><tbody>`;
-            note.content.rows.forEach(r => {
-              notesHtml += noteRow2(r.label, fmtNum(r.amount));
-            });
-            if (note.content.showTotal) {
-              notesHtml += noteRow2(L.total, fmtNum(note.content.total), { bold: true, line: LINE_TYPE.TOP });
-            }
-            notesHtml += `</tbody></table>`;
-          } else if (note.content.type === 'ppe') {
-            const ppe = note.content;
-            if (ppe.register && ppe.register.length > 0) {
-              notesHtml += `<table class="note-table"><thead><tr>
-                <th style="width:35%">${lang === 'BM' ? 'Keterangan' : 'Description'}</th>
-                <th class="right" style="width:20%">${lang === 'BM' ? 'Kos' : 'Cost'}<br>${L.rm}</th>
-                <th class="right" style="width:20%">${lang === 'BM' ? 'Susut Nilai Terkumpul' : 'Accum. Dep.'}<br>${L.rm}</th>
-                <th class="right" style="width:15%">${lang === 'BM' ? 'NBV' : 'NBV'}<br>${L.rm}</th>
-              </tr></thead><tbody>`;
-              ppe.register.forEach(item => {
-                const cat = PPE_CATEGORIES[item.category] || PPE_CATEGORIES['OFFICE_EQUIPMENT'];
-                const cost = parseFloat(item.cost) || 0;
-                const accDepBF = parseFloat(item.accDepBF) || 0;
-                const currDep = Math.min(cost * (cat.rate / 100), cost - accDepBF);
-                const accDepCF = accDepBF + currDep;
-                const nbv = cost - accDepCF;
-                notesHtml += `<tr><td>${item.description || '-'}</td><td class="right">${fmtNum(cost)}</td><td class="right">${fmtNum(accDepCF)}</td><td class="right">${fmtNum(nbv)}</td></tr>`;
-              });
-              notesHtml += `<tr style="font-weight:bold;border-top:2px solid #000"><td>${L.total}</td><td class="right">${fmtNum(ppe.cost)}</td><td class="right">${fmtNum(ppe.accDep)}</td><td class="right">${fmtNum(ppe.nbv)}</td></tr>`;
-              notesHtml += `</tbody></table>`;
-            } else {
-              notesHtml += `<table class="fs"><tbody>
-                <tr><td style="width:60%">${L.atCost}</td><td class="right">${fmtNum(ppe.cost + ppe.accDep)}</td></tr>
-                <tr><td>${L.lessAccDep}</td><td class="right">(${fmtNum(ppe.accDep)})</td></tr>
-                <tr style="border-top:1px solid #000"><td class="bold">${L.nbv}</td><td class="right bold">${fmtNum(ppe.nbv)}</td></tr>
-              </tbody></table>`;
-            }
-            notesHtml += `<p class="note-text">${L.depCharge}: ${L.rm} ${fmtNum(ppe.currentDep)}</p>`;
-          } else if (note.content.type === 'sharecapital') {
-            notesHtml += `<table class="fs"><tbody>
-              <tr><td style="width:60%">${L.issuedPaid}</td><td></td></tr>
-              <tr><td class="indent">${L.ordinaryShares}</td><td class="right">${fmtNum(note.content.amount)}</td></tr>
-            </tbody></table>`;
-          } else if (note.content.type === 'policies') {
-            notesHtml += `<p class="note-text"><strong>2.1 ${L.revenueRecog}</strong></p>
-              <p class="note-text">${lang === 'BM' ? 'Hasil diukur pada nilai saksama balasan yang diterima atau akan diterima. Hasil daripada jualan barangan diiktiraf apabila risiko dan ganjaran pemilikan yang ketara telah dipindahkan kepada pembeli.' : 'Revenue is measured at the fair value of consideration received or receivable. Revenue from sale of goods is recognised when significant risks and rewards of ownership have been transferred to the buyer.'}</p>
-              <p class="note-text"><strong>2.2 ${L.ppePolicy}</strong></p>
-              <p class="note-text">${lang === 'BM' ? 'Hartanah, loji dan peralatan dinyatakan pada kos tolak susut nilai terkumpul. Susut nilai dicaj ke penyata untung rugi secara garis lurus ke atas anggaran hayat berguna aset.' : 'Property, plant and equipment are stated at cost less accumulated depreciation. Depreciation is charged to profit or loss on a straight-line basis over the estimated useful lives of the assets.'}</p>
-              <p class="note-text"><strong>2.3 ${L.financialInstr}</strong></p>
-              <p class="note-text">${lang === 'BM' ? 'Aset dan liabiliti kewangan diiktiraf apabila Syarikat menjadi pihak kepada peruntukan kontrak instrumen tersebut.' : 'Financial assets and liabilities are recognised when the Company becomes a party to the contractual provisions of the instrument.'}</p>`;
-          } else if (note.content.type === 'relatedparty') {
-            notesHtml += `<p class="note-text"><strong>(a) ${lang === 'BM' ? 'Identiti pihak berkaitan' : 'Identities of related parties'}</strong></p>
-              <p class="note-text">${lang === 'BM' ? 'Syarikat mempunyai hubungan pihak berkaitan dengan pengarah dan kakitangan pengurusan utama.' : 'The Company has related party relationships with its directors and key management personnel.'}</p>
-              <p class="note-text"><strong>(b) ${lang === 'BM' ? 'Pampasan kakitangan pengurusan utama' : 'Key management personnel compensation'}</strong></p>
-              <table class="fs"><tbody>
-                <tr><td style="width:60%">${lang === 'BM' ? 'Imbuhan pengarah' : 'Directors\' remuneration'}</td><td class="right">${fmtNum(note.content.directorFees)}</td></tr>
-              </tbody></table>`;
-          }
-        }
-        
-        notesHtml += `</div>`;
-      }
-      
-      html += notesHtml;
-    }
-    
-    html += `</body></html>`;
-    return html;
-  };
-
-  // Export Full FS to PDF using jsPDF (if available)
-  const exportFullFSPdf = async (model, filename) => {
-    if (!model) {
-      alert('Please generate financial statements first.');
-      return;
-    }
-    
-    // Check if jsPDF is available
-    if (typeof jspdf === 'undefined' && typeof jsPDF === 'undefined') {
-      // Fallback to print dialog
-      const html = renderFullFSHtml(model);
-      printHtmlToPdf(html, filename.replace('.pdf', ''));
-      return;
-    }
-    
-    try {
-      const { jsPDF } = window.jspdf || window;
-      const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-      
-      const { meta, labels: L, helpers, sections, applicability: appl } = model;
-      const { fmtNum, fmtBracket } = helpers;
-      const pageWidth = 210;
-      const pageHeight = 297;
-      const margin = 20;
-      const contentWidth = pageWidth - (margin * 2);
-      let y = margin;
-      
-      // Helper to add page number
-      const addPageNumber = (pageNum) => {
-        doc.setFontSize(9);
-        doc.setTextColor(128);
-        doc.text(`${L.page} ${pageNum}`, pageWidth - margin, pageHeight - 10, { align: 'right' });
-        doc.setTextColor(0);
-      };
-      
-      // Cover Page
-      doc.setFontSize(22);
-      doc.setFont('times', 'bold');
-      doc.text(meta.companyName.toUpperCase(), pageWidth / 2, 80, { align: 'center' });
-      doc.setFontSize(11);
-      doc.setFont('times', 'normal');
-      doc.text(`(${L.regNo}: ${meta.companyRegNo})`, pageWidth / 2, 90, { align: 'center' });
-      doc.setFontSize(10);
-      doc.text(`(${L.incMalaysia})`, pageWidth / 2, 97, { align: 'center' });
-      doc.setFontSize(18);
-      doc.setFont('times', 'bold');
-      doc.text(L.title, pageWidth / 2, 130, { align: 'center' });
-      doc.setFontSize(12);
-      doc.setFont('times', 'normal');
-      doc.text(L.forYear, pageWidth / 2, 145, { align: 'center' });
-      doc.setFontSize(14);
-      doc.setFont('times', 'bold');
-      doc.text(meta.fyeDisplay.toUpperCase(), pageWidth / 2, 155, { align: 'center' });
-      doc.setFontSize(10);
-      doc.setFont('times', 'italic');
-      doc.text(meta.accountingStandard, pageWidth / 2, 200, { align: 'center' });
-      addPageNumber(1);
-      
-      // Contents Page
-      doc.addPage();
-      y = margin;
-      doc.setFontSize(14);
-      doc.setFont('times', 'bold');
-      doc.text(meta.companyName.toUpperCase(), pageWidth / 2, y, { align: 'center' });
-      y += 15;
-      doc.setFontSize(12);
-      doc.text(L.contents, pageWidth / 2, y, { align: 'center' });
-      y += 20;
-      doc.setFontSize(11);
-      doc.setFont('times', 'normal');
-      model.toc.forEach(item => {
-        doc.text(item.title, margin + 30, y);
-        doc.text(String(item.page), pageWidth - margin - 30, y, { align: 'right' });
-        y += 8;
-      });
-      addPageNumber(2);
-      
-      // For remaining pages, use autoTable if available, otherwise show message
-      if (typeof doc.autoTable === 'function') {
-        // Add Statement pages using autoTable
-        // This would be a more complete implementation
-      }
-      
-      // Save the PDF
-      doc.save(filename);
-      
-    } catch (err) {
-      console.error('PDF export error:', err);
-      // Fallback to HTML print
-      const html = renderFullFSHtml(model);
-      printHtmlToPdf(html, filename.replace('.pdf', ''));
-    }
-  };
-
-  // Export Full FS to DOCX - Enhanced version
-  const exportFullFSDocx = (model, filename) => {
-    console.log('exportFullFSDocx called:', filename);
-    
-    if (!model) {
-      alert('Please generate financial statements first.');
-      return;
-    }
-    
-    try {
-      // Generate Word-compatible HTML with proper page breaks
-      const html = renderFullFSHtml(model);
-      
-      // Enhanced Word HTML wrapper
-      const wordHtml = `<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-<!--[if gte mso 9]>
-<xml>
-<w:WordDocument>
-<w:View>Print</w:View>
-<w:Zoom>100</w:Zoom>
-<w:DoNotOptimizeForBrowser/>
-</w:WordDocument>
-</xml>
-<![endif]-->
-<style>
-@page { size: A4; margin: 2cm; }
-body { font-family: "Times New Roman", Times, serif; font-size: 11pt; line-height: 1.5; }
-.page { page-break-after: always; }
-.page:last-child { page-break-after: avoid; }
-table { width: 100%; border-collapse: collapse; page-break-inside: avoid; }
-.right { text-align: right; }
-.center { text-align: center; }
-.bold { font-weight: bold; }
-</style>
-</head>
-<body>
-${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*<\/head>/, '').replace(/<body>/, '').replace(/<\/body>/, '')}
-</body>
-</html>`;
-      
-      const blob = new Blob([wordHtml], { type: 'application/msword;charset=utf-8' });
-      downloadBlob(blob, filename);
-      console.log('Word document downloaded:', filename);
-    } catch (err) {
-      console.error('exportFullFSDocx error:', err);
-      alert('Error exporting Word document: ' + err.message);
-    }
-  };
-
-  // Preview Full FS with model info
-  const previewFullFS = (lang = 'EN') => {
-    if (!res) {
-      alert('Please generate financial statements first.');
-      return;
-    }
-    
-    const model = buildFullFSModel({
-      entityType: companyType,
-      lang,
-      company: { name: companyName, regNo: companyRegNo },
-      fsRes: res
-    });
-    
-    if (!model) {
-      alert('Error building FS model.');
-      return;
-    }
-    
-    const html = renderFullFSHtml(model);
-    
-    // Open in new window
-    const w = window.open('', '_blank');
-    if (w) {
-      w.document.open();
-      w.document.write(html);
-      w.document.close();
-    } else {
-      alert('Pop-up blocked. Please allow pop-ups for this site.');
-    }
-    
-    return model;
-  };
-
-  // Download Full FS
-  const downloadFullFS = (format, lang = 'EN') => {
-    console.log('downloadFullFS called:', format, lang);
-    
-    if (!res) {
-      alert('Please generate financial statements first.');
-      return;
-    }
-    
-    try {
-      const model = buildFullFSModel({
-        entityType: companyType,
-        lang,
-        company: { name: companyName, regNo: companyRegNo },
-        fsRes: res
-      });
-      
-      if (!model) {
-        alert('Error building FS model.');
-        return;
-      }
-      
-      const coName = (companyName || 'Company').replace(/[^a-zA-Z0-9]/g, '_');
-      const suffix = lang === 'BM' ? '_BM' : '_EN';
-      
-      if (format === 'html') {
-        const html = renderFullFSHtml(model);
-        const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-        downloadBlob(blob, `${coName}_FS_${currentYear}${suffix}.html`);
-        setLogs(prev => [...prev, { t: 'ok', m: `✓ Full FS HTML downloaded (${lang})` }]);
-      } else if (format === 'docx' || format === 'doc') {
-        exportFullFSDocx(model, `${coName}_FS_${currentYear}${suffix}.doc`);
-        setLogs(prev => [...prev, { t: 'ok', m: `✓ Full FS Word document downloaded (${lang})` }]);
-      } else if (format === 'pdf') {
-        exportFullFSPdf(model, `${coName}_FS_${currentYear}${suffix}.pdf`);
-      }
-    } catch (err) {
-      console.error('downloadFullFS error:', err);
-      alert('Error exporting: ' + err.message);
-    }
-  };
-
-
   // ===================== V8: MANAGEMENT PACK (ENHANCED) =====================
   
   const buildManagementPackModel = ({ lang = 'EN' }) => {
@@ -6807,13 +4179,13 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     const ar = calculateOpenItemAgeing(tradeReceivables, asOf, 'customerName');
     const ap = calculateOpenItemAgeing(tradePayables, asOf, 'supplierName');
     
-    const ratios = { gpMargin: res.is.rev > 0 ? res.is.gp / res.is.rev * 100 : 0, npMargin: res.is.rev > 0 ? res.is.np / res.is.rev * 100 : 0, currentRatio: res.bs.totCL > 0 ? res.bs.totCA / res.bs.totCL : null, quickRatio: res.bs.totCL > 0 ? (res.bs.totCA - (res.bs.inv || 0)) / res.bs.totCL : null, debtToEquity: res.bs.totE > 0 ? res.bs.totL / res.bs.totE : 0, roe: res.bs.totE > 0 ? res.is.np / res.bs.totE * 100 : 0, roa: res.bs.totA > 0 ? res.is.np / res.bs.totA * 100 : 0, workingCapital: res.bs.totCA - res.bs.totCL };
+    const ratios = { gpMargin: res.is.rev > 0 ? res.is.gp / res.is.rev * 100 : null, npMargin: res.is.rev > 0 ? res.is.np / res.is.rev * 100 : null, currentRatio: res.bs.totCL > 0 ? res.bs.totCA / res.bs.totCL : null, quickRatio: res.bs.totCL > 0 ? (res.bs.totCA - (res.bs.inv || 0)) / res.bs.totCL : null, debtToEquity: res.bs.totE > 0 ? res.bs.totL / res.bs.totE : null, roe: res.bs.totE > 0 ? res.is.np / res.bs.totE * 100 : null, roa: res.bs.totA > 0 ? res.is.np / res.bs.totA * 100 : null, workingCapital: res.bs.totCA - res.bs.totCL };
     
     const ppeItems = ppeRegister.map(p => { const cost = parseFloat(p.cost) || 0; const accDep = parseFloat(p.accDepBF) || 0; const cat = PPE_CATEGORIES[p.category] || PPE_CATEGORIES['OFFICE_EQUIPMENT']; const currDep = Math.min(cost * (cat.rate / 100), cost - accDep); return { desc: p.description, cost, nbv: cost - accDep - currDep }; });
     const topDebtors = ar.top;
     const topCreditors = ap.top;
     
-    return { meta: { companyName: companyName || 'Company', companyRegNo: companyRegNo || '', year: currentYear, lang, asOf, generated: new Date().toLocaleString() }, is: res.is, bs: res.bs, ratios, expenses, arAgeing: ar.ageing, apAgeing: ap.ageing, ppeItems, topDebtors, topCreditors, helpers: { fmtNum, fmtPct, fmtK } };
+    return { meta: { companyName: companyName || 'Company', companyRegNo: companyRegNo || '', year: currentYear, lang, asOf, periodLabel: managementPeriodLabel(bankReportingPeriod), generated: new Date().toLocaleString() }, is: res.is, bs: res.bs, ratios, expenses, arAgeing: ar.ageing, apAgeing: ap.ageing, ppeItems, topDebtors, topCreditors, planningHtml: managementPlanningHtml(isEN, amount => amount == null ? '—' : amount.toLocaleString('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 2 })), helpers: { fmtNum, fmtPct, fmtK } };
   };
 
   const renderManagementPackHtml = (model) => {
@@ -6823,11 +4195,11 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     
     const bar = (pct, color) => `<div style="height:14px;background:#e5e7eb;border-radius:3px;overflow:hidden"><div style="height:100%;width:${Math.min(pct,100)}%;background:${color};border-radius:3px"></div></div>`;
     // Safe ratio formatter: null means no current liabilities → show N/A
-    const ratioColor = (v, goodThreshold, bad) => v == null ? '#64748b' : (bad ? (v <= goodThreshold ? '#059669' : '#dc2626') : (v >= goodThreshold ? '#059669' : '#dc2626'));
+    const ratioColor = () => '#334155';
     
     const css = `@page{size:A4;margin:8mm}@media print{.page{page-break-after:always}.page:last-child{page-break-after:avoid}}*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',Arial,sans-serif;font-size:9pt;color:#1f2937;max-width:210mm;margin:0 auto;background:#fff}.page{padding:12px;min-height:285mm;position:relative}.hdr{background:linear-gradient(135deg,#1e3a8a,#3b82f6);color:#fff;padding:12px 16px;border-radius:6px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}.hdr h1{font-size:14pt;margin:0}.hdr .sub{font-size:8pt;opacity:.9}.hdr .meta{text-align:right;font-size:7pt;opacity:.8}.sec{margin-bottom:8px}.sec-title{font-size:10pt;font-weight:700;color:#1e3a8a;border-bottom:2px solid #3b82f6;padding-bottom:3px;margin-bottom:6px}.g2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.g3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}.g4{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px}.card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:8px}.card.blue{background:linear-gradient(135deg,#eff6ff,#dbeafe);border-color:#93c5fd}.card.green{background:linear-gradient(135deg,#f0fdf4,#dcfce7);border-color:#86efac}.card.red{background:linear-gradient(135deg,#fef2f2,#fee2e2);border-color:#fca5a5}.card.purple{background:linear-gradient(135deg,#faf5ff,#f3e8ff);border-color:#c4b5fd}.card.amber{background:linear-gradient(135deg,#fffbeb,#fef3c7);border-color:#fcd34d}.kpi{text-align:center}.kv{font-size:15pt;font-weight:700;color:#1e3a8a}.kv.grn{color:#059669}.kv.rd{color:#dc2626}.kl{font-size:7pt;color:#64748b;text-transform:uppercase;margin-top:1px}.ks{font-size:7pt;color:#6b7280}table{width:100%;border-collapse:collapse;font-size:8pt}th,td{padding:3px 5px;text-align:left;border-bottom:1px solid #e5e7eb}th{background:#f1f5f9;font-weight:600;color:#475569;font-size:7pt}.r{text-align:right}.b{font-weight:700}.tr{background:#f1f5f9;font-weight:700;border-top:2px solid #3b82f6}.ftr{position:absolute;bottom:6px;left:12px;right:12px;text-align:center;font-size:7pt;color:#9ca3af;border-top:1px solid #e5e7eb;padding-top:3px}.ct{font-weight:600;color:#1e3a8a;margin-bottom:5px;font-size:8pt}`;
     
-    const hdr = `<div class="hdr"><div><h1>${meta.companyName}</h1><div class="sub">${isEN ? 'Management Report' : 'Laporan Pengurusan'} • FY ${meta.year}</div></div><div class="meta">${meta.companyRegNo ? meta.companyRegNo + '<br>' : ''}${isEN ? 'Generated' : 'Dijana'}: ${meta.generated}<br>ashcore Management Account Automation ${APP_VERSION}</div></div>`;
+    const hdr = `<div class="hdr"><div><h1>${meta.companyName}</h1><div class="sub">${isEN ? 'Management Report' : 'Laporan Pengurusan'} • ${meta.periodLabel} • ${isEN ? 'Unaudited' : 'Tidak diaudit'}</div></div><div class="meta">${meta.companyRegNo ? meta.companyRegNo + '<br>' : ''}${isEN ? 'Generated' : 'Dijana'}: ${meta.generated}<br>ashcore Management Account Automation ${APP_VERSION}</div></div>`;
     
     let html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${meta.companyName} - Management Report</title><style>${css}</style></head><body>`;
     
@@ -6854,9 +4226,9 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
           <tr class="tr" style="background:#dcfce7"><td class="b">${isEN ? 'Net Profit' : 'Untung Bersih'}</td><td class="r b" style="color:${is.np>=0?'#059669':'#dc2626'}">${fmtNum(is.np)}</td><td class="r b">${fmtPct(ratios.npMargin)}</td></tr></table>
         </div>
         <div class="card"><div class="ct">📈 ${isEN ? 'Financial Ratios' : 'Nisbah Kewangan'}</div>
-          <table><tr><td>${isEN ? 'Current Ratio' : 'Nisbah Semasa'}</td><td class="r b" style="color:${ratioColor(ratios.currentRatio,1,false)}">${fmtR(ratios.currentRatio)}</td><td style="width:80px">${ratios.currentRatio != null ? bar(ratios.currentRatio/2*100, ratios.currentRatio >= 1 ? '#10b981' : '#ef4444') : '<span style="font-size:7pt;color:#64748b">N/A</span>'}</td></tr>
-          <tr><td>${isEN ? 'Quick Ratio' : 'Nisbah Cepat'}</td><td class="r b" style="color:${ratioColor(ratios.quickRatio,1,false)}">${fmtR(ratios.quickRatio)}</td><td>${ratios.quickRatio != null ? bar(ratios.quickRatio/2*100, ratios.quickRatio >= 1 ? '#10b981' : '#ef4444') : '<span style="font-size:7pt;color:#64748b">N/A</span>'}</td></tr>
-          <tr><td>${isEN ? 'Debt to Equity' : 'Hutang/Ekuiti'}</td><td class="r b" style="color:${ratios.debtToEquity <= 1 ? '#059669' : '#f59e0b'}">${fmtR(ratios.debtToEquity)}</td><td>${bar(ratios.debtToEquity/2*100, ratios.debtToEquity <= 1 ? '#10b981' : '#f59e0b')}</td></tr>
+          <table><tr><td>${isEN ? 'Current Ratio' : 'Nisbah Semasa'}</td><td class="r b" style="color:${ratioColor(ratios.currentRatio,1,false)}">${fmtR(ratios.currentRatio)}</td><td style="width:80px">${ratios.currentRatio != null ? bar(ratios.currentRatio/2*100, '#3b82f6') : '<span style="font-size:7pt;color:#64748b">N/A</span>'}</td></tr>
+          <tr><td>${isEN ? 'Quick Ratio' : 'Nisbah Cepat'}</td><td class="r b" style="color:${ratioColor(ratios.quickRatio,1,false)}">${fmtR(ratios.quickRatio)}</td><td>${ratios.quickRatio != null ? bar(ratios.quickRatio/2*100, '#3b82f6') : '<span style="font-size:7pt;color:#64748b">N/A</span>'}</td></tr>
+          <tr><td>${isEN ? 'Total Liabilities / Closing Equity' : 'Jumlah Liabiliti / Ekuiti Penutup'}</td><td class="r b" style="color:${'#334155'}">${fmtR(ratios.debtToEquity)}</td><td>${bar(ratios.debtToEquity/2*100, '#3b82f6')}</td></tr>
           <tr><td>${isEN ? 'Return on Equity' : 'Pulangan Ekuiti'}</td><td class="r b">${fmtPct(ratios.roe)}</td><td>${bar(Math.abs(ratios.roe)/30*100, ratios.roe >= 0 ? '#3b82f6' : '#ef4444')}</td></tr>
           <tr><td>${isEN ? 'Return on Assets' : 'Pulangan Aset'}</td><td class="r b">${fmtPct(ratios.roa)}</td><td>${bar(Math.abs(ratios.roa)/20*100, ratios.roa >= 0 ? '#3b82f6' : '#ef4444')}</td></tr>
           <tr class="tr"><td>${isEN ? 'Working Capital' : 'Modal Kerja'}</td><td class="r b" style="color:${ratios.workingCapital >= 0 ? '#059669' : '#dc2626'}">RM ${fmtNum(ratios.workingCapital)}</td><td></td></tr></table>
@@ -6881,30 +4253,6 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
       </div></div>
       <div class="ftr">${isEN ? 'Page' : 'Muka Surat'} 1 • ${meta.companyName}</div>
     </div>`;
-    
-    // Generate narrative insights
-    const insights = [];
-    if (ratios.gpMargin >= 30) insights.push({ type: 'good', text: isEN ? 'Strong gross margin above 30% indicates healthy pricing and cost control' : 'Margin kasar kukuh melebihi 30% menunjukkan penetapan harga dan kawalan kos yang sihat' });
-    else if (ratios.gpMargin < 20) insights.push({ type: 'warn', text: isEN ? 'Gross margin below 20% may indicate pricing pressure or high direct costs' : 'Margin kasar di bawah 20% mungkin menunjukkan tekanan harga atau kos langsung yang tinggi' });
-    if (ratios.currentRatio == null) insights.push({ type: 'good', text: isEN ? 'No current liabilities — current ratio is N/A (strong position)' : 'Tiada liabiliti semasa — nisbah semasa tidak berkenaan (kedudukan kukuh)' });
-    else if (ratios.currentRatio >= 1.5) insights.push({ type: 'good', text: isEN ? 'Current ratio above 1.5 shows healthy short-term liquidity' : 'Nisbah semasa melebihi 1.5 menunjukkan kecairan jangka pendek yang sihat' });
-    else if (ratios.currentRatio < 1) insights.push({ type: 'warn', text: isEN ? 'Current ratio below 1 indicates potential liquidity risk' : 'Nisbah semasa di bawah 1 menunjukkan risiko kecairan' });
-    if (arAgeing.over90 > arAgeing.total * 0.2) insights.push({ type: 'warn', text: isEN ? `${fmtPct(arAgeing.over90/arAgeing.total*100)} of receivables overdue >90 days - review collection efforts` : `${fmtPct(arAgeing.over90/arAgeing.total*100)} penghutang tertunggak >90 hari - semak usaha kutipan` });
-    if (ratios.debtToEquity > 2) insights.push({ type: 'warn', text: isEN ? 'High leverage with debt-to-equity above 2x' : 'Leveraj tinggi dengan hutang/ekuiti melebihi 2x' });
-    else if (ratios.debtToEquity <= 0.5) insights.push({ type: 'good', text: isEN ? 'Conservative capital structure with low debt' : 'Struktur modal konservatif dengan hutang rendah' });
-    if (is.np > 0 && ratios.roe >= 15) insights.push({ type: 'good', text: isEN ? `Strong ROE of ${fmtPct(ratios.roe)} indicates efficient use of equity` : `ROE kukuh ${fmtPct(ratios.roe)} menunjukkan penggunaan ekuiti yang cekap` });
-    if (ratios.workingCapital < 0) insights.push({ type: 'warn', text: isEN ? 'Negative working capital - may need to improve cash cycle' : 'Modal kerja negatif - mungkin perlu memperbaiki kitaran tunai' });
-    
-    // Add insights box at end of page 1
-    if (insights.length > 0) {
-      html = html.replace('</div>\n      <div class="ftr">' + (isEN ? 'Page' : 'Muka Surat') + ' 1', `
-      <div class="sec"><div class="card amber"><div class="ct">💡 ${isEN ? 'Management Insights & Recommendations' : 'Pandangan & Cadangan Pengurusan'}</div>
-        <ul style="margin:0;padding-left:15px;font-size:8pt">
-          ${insights.map(i => `<li style="color:${i.type === 'good' ? '#059669' : '#dc2626'};margin:3px 0">${i.type === 'good' ? '✓' : '⚠'} ${i.text}</li>`).join('')}
-        </ul>
-      </div></div>
-      </div>\n      <div class="ftr">${isEN ? 'Page' : 'Muka Surat'} 1`);
-    }
     
     // PAGE 2: AR/AP & Details
     html += `<div class="page">${hdr}
@@ -6946,18 +4294,10 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
         ${ppeItems.map(p => `<tr><td>${p.desc}</td><td class="r">${fmtNum(p.cost)}</td><td class="r b">${fmtNum(p.nbv)}</td></tr>`).join('')}
         <tr class="tr"><td>${isEN ? 'Total' : 'Jumlah'}</td><td></td><td class="r">${fmtNum(bs.ppe)}</td></tr></table>
       </div>` : ''}
-      <div class="sec"><div class="card" style="background:linear-gradient(135deg,#1e3a8a,#3b82f6);color:#fff;padding:15px">
-        <div style="font-size:11pt;font-weight:700;margin-bottom:8px">⚡ ${isEN ? 'Financial Health Score' : 'Skor Kesihatan Kewangan'}</div>
-        <div class="g4">
-          <div style="text-align:center"><div style="font-size:20pt;font-weight:700">${ratios.gpMargin >= 30 ? 'A' : ratios.gpMargin >= 20 ? 'B' : ratios.gpMargin >= 10 ? 'C' : 'D'}</div><div style="font-size:7pt;opacity:.9">${isEN ? 'Profitability' : 'Keuntungan'}</div></div>
-          <div style="text-align:center"><div style="font-size:20pt;font-weight:700">${ratios.currentRatio == null ? 'N/A' : ratios.currentRatio >= 2 ? 'A' : ratios.currentRatio >= 1.5 ? 'B' : ratios.currentRatio >= 1 ? 'C' : 'D'}</div><div style="font-size:7pt;opacity:.9">${isEN ? 'Liquidity' : 'Kecairan'}</div></div>
-          <div style="text-align:center"><div style="font-size:20pt;font-weight:700">${ratios.debtToEquity <= 0.5 ? 'A' : ratios.debtToEquity <= 1 ? 'B' : ratios.debtToEquity <= 2 ? 'C' : 'D'}</div><div style="font-size:7pt;opacity:.9">${isEN ? 'Leverage' : 'Leveraj'}</div></div>
-          <div style="text-align:center"><div style="font-size:20pt;font-weight:700">${arAgeing.over90 <= arAgeing.total * 0.1 ? 'A' : arAgeing.over90 <= arAgeing.total * 0.2 ? 'B' : arAgeing.over90 <= arAgeing.total * 0.3 ? 'C' : 'D'}</div><div style="font-size:7pt;opacity:.9">${isEN ? 'Collections' : 'Kutipan'}</div></div>
-        </div>
-      </div></div>
       <div class="ftr">${isEN ? 'Page' : 'Muka Surat'} 2 • ${meta.companyName} • ${isEN ? 'Generated by' : 'Dijana oleh'} ashcore Management Account Automation ${APP_VERSION}</div>
     </div>`;
     
+    if (model.planningHtml) html += '<div class="page">' + hdr + '<h2>' + (isEN ? 'Management planning' : 'Perancangan pengurusan') + '</h2>' + model.planningHtml + '</div>';
     return html + '</body></html>';
   };
 
@@ -6997,19 +4337,19 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     // ── Helpers ──────────────────────────────────────────────
     const fmtN  = (n) => n == null ? '-' : Number(n).toLocaleString('en-MY', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
     const fmtP  = (n) => (n == null || isNaN(n)) ? '-' : n.toFixed(1) + '%';
-    const fmtVar = (cy, py) => { if (!py) return '-'; const v = ((cy - py) / Math.abs(py)) * 100; return (v >= 0 ? '▲ ' : '▼ ') + Math.abs(v).toFixed(1) + '%'; };
-    const varStyle = (cy, py) => { if (!py) return ''; return cy >= py ? 'color:#059669' : 'color:#dc2626'; };
+    const fmtVar = (cy, py) => { const v = growthFromPositiveBase(cy, py); return v === null ? '—' : v.toFixed(1) + '%'; };
+    const varStyle = () => '';
     const bracket = (n) => n < 0 ? `(${fmtN(Math.abs(n))})` : fmtN(n);
 
     // ── Ratios ────────────────────────────────────────────────
     const R = {
-      gpM: is.rev > 0 ? is.gp / is.rev * 100 : 0,
-      npM: is.rev > 0 ? is.np / is.rev * 100 : 0,
-      cr:  bs.totCL > 0 ? bs.totCA / bs.totCL : 0,
-      qr:  bs.totCL > 0 ? (bs.totCA - (bs.inv||0)) / bs.totCL : 0,
-      de:  bs.totE  > 0 ? bs.totL  / bs.totE  : 0,
-      roe: bs.totE  > 0 ? is.np    / bs.totE  * 100 : 0,
-      roa: bs.totA  > 0 ? is.np    / bs.totA  * 100 : 0,
+      gpM: is.rev > 0 ? is.gp / is.rev * 100 : null,
+      npM: is.rev > 0 ? is.np / is.rev * 100 : null,
+      cr:  bs.totCL > 0 ? bs.totCA / bs.totCL : null,
+      qr:  bs.totCL > 0 ? (bs.totCA - (bs.inv||0)) / bs.totCL : null,
+      de:  bs.totE  > 0 ? bs.totL  / bs.totE  : null,
+      roe: bs.totE  > 0 ? is.np    / bs.totE  * 100 : null,
+      roa: bs.totA  > 0 ? is.np    / bs.totA  * 100 : null,
       wc:  bs.totCA - bs.totCL,
       dso: is.rev > 0 ? (bs.tr||0) / is.rev * 365 : 0,
       dpo: is.cos > 0 ? (bs.tp||0) / is.cos * 365 : 0,
@@ -7028,8 +4368,8 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     const coReg    = companyRegNo ? `(${companyRegNo})` : '';
     const stdLabel = config?.standard || 'MPERS';
     const coType   = config?.name || '';
-    const period   = fyeDisplay || `31 December ${currentYear}`;
-    const periodFor = isEN ? `For the Financial Year Ended ${period}` : `Bagi Tahun Kewangan Berakhir ${period}`;
+    const period   = managementPeriodLabel(bankReportingPeriod);
+    const periodFor = (isEN ? 'Reporting period: ' : 'Tempoh pelaporan: ') + period;
     const genDate  = new Date().toLocaleDateString('en-MY', { day:'2-digit', month:'long', year:'numeric' });
 
     // ── Expense line items ────────────────────────────────────
@@ -7172,18 +4512,13 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     // ═══════════════════════════════════════════════════════════
     // PAGE 2 — EXECUTIVE SUMMARY
     // ═══════════════════════════════════════════════════════════
-    const pyRev = is.py_rev||0, pyGp = is.py_gp||0, pyNp = is.py_np||0;
+    const hasPriorIS = priorManagementAvailable(priorISItems);
+    const pyRev = hasPriorIS ? is.py_rev : null, pyGp = hasPriorIS ? is.py_gp : null, pyNp = hasPriorIS ? is.py_np : null;
     const insights = [];
     if (is.np > 0) insights.push({ t:'g', m: isEN ? `Profitable year — Net Profit RM ${fmtN(is.np)} (${fmtP(R.npM)} margin)` : `Tahun menguntungkan — Untung Bersih RM ${fmtN(is.np)} (margin ${fmtP(R.npM)})` });
     else if (is.np < 0) insights.push({ t:'w', m: isEN ? `Loss year — Net Loss RM ${fmtN(Math.abs(is.np))}. Review cost structure.` : `Tahun kerugian — Kerugian Bersih RM ${fmtN(Math.abs(is.np))}.` });
-    if (R.gpM >= 30) insights.push({ t:'g', m: isEN ? `Strong gross margin ${fmtP(R.gpM)} — healthy pricing & cost control` : `Margin kasar kukuh ${fmtP(R.gpM)}` });
-    else if (R.gpM > 0 && R.gpM < 20) insights.push({ t:'w', m: isEN ? `Low gross margin ${fmtP(R.gpM)} — review pricing or direct costs` : `Margin kasar rendah ${fmtP(R.gpM)}` });
-    if (R.cr >= 1.5) insights.push({ t:'g', m: isEN ? `Healthy liquidity — Current Ratio ${R.cr.toFixed(2)}x` : `Kecairan sihat — Nisbah Semasa ${R.cr.toFixed(2)}x` });
-    else if (R.cr < 1) insights.push({ t:'w', m: isEN ? `Liquidity concern — Current Ratio ${R.cr.toFixed(2)}x (below 1.0x)` : `Kebimbangan kecairan — Nisbah Semasa ${R.cr.toFixed(2)}x` });
-    if (R.wc < 0) insights.push({ t:'w', m: isEN ? `Negative working capital RM ${fmtN(Math.abs(R.wc))} — monitor short-term obligations` : `Modal kerja negatif RM ${fmtN(Math.abs(R.wc))}` });
-    else insights.push({ t:'g', m: isEN ? `Positive working capital RM ${fmtN(R.wc)}` : `Modal kerja positif RM ${fmtN(R.wc)}` });
-    if (pyRev > 0 && is.rev > pyRev) insights.push({ t:'g', m: isEN ? `Revenue grew ${fmtP((is.rev-pyRev)/pyRev*100)} YoY` : `Hasil meningkat ${fmtP((is.rev-pyRev)/pyRev*100)} berbanding tahun lalu` });
-    else if (pyRev > 0 && is.rev < pyRev) insights.push({ t:'w', m: isEN ? `Revenue declined ${fmtP((pyRev-is.rev)/pyRev*100)} YoY` : `Hasil menurun ${fmtP((pyRev-is.rev)/pyRev*100)} berbanding tahun lalu` });
+    if (bs.totCL > bs.totCA) insights.push({ t:'w', m: isEN ? 'Current liabilities exceed current assets. Compare payment dates with the cash outlook.' : 'Liabiliti semasa melebihi aset semasa. Bandingkan tarikh bayaran dengan unjuran tunai.' });
+    if (priorManagementAvailable(priorISItems) && pyRev > 0) insights.push({ t:'i', m: isEN ? 'Revenue change vs prior year: ' + fmtVar(is.rev, pyRev) : 'Perubahan hasil berbanding tahun lalu: ' + fmtVar(is.rev, pyRev) });
     if (arA.ov > 0 && arA.tot > 0) insights.push({ t:'w', m: isEN ? `RM ${fmtN(arA.ov)} (${fmtP(arA.ov/arA.tot*100)}) receivables overdue >90 days` : `RM ${fmtN(arA.ov)} (${fmtP(arA.ov/arA.tot*100)}) penghutang tertunggak >90 hari` });
 
     html += `<div class="pg">
@@ -7194,6 +4529,8 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
         <div class="card ${is.np>=0?'gr':'re'} kpi"><div class="kv ${is.np>=0?'g':'r'}">RM ${fmtN(Math.abs(is.np))}${is.np<0?' (Loss)':''}</div><div class="kl">${isEN ? 'Net Profit' : 'Untung Bersih'}</div><div class="ks">${fmtP(R.npM)}</div></div>
         <div class="card bl kpi"><div class="kv" style="color:#1d4ed8">RM ${fmtN(bs.cash)}</div><div class="kl">${isEN ? 'Cash & Bank' : 'Tunai & Bank'}</div></div>
       </div>
+      <p>${isEN ? 'Ratios use generated period figures and closing balances. No external thresholds or peer benchmarks have been applied.' :
+        'Nisbah menggunakan angka tempoh dan baki penutup yang dijana. Tiada ambang atau penanda aras luaran digunakan.'}</p>
       <div class="g2">
         <div>
           <div class="sh">${isEN ? 'Financial Ratios' : 'Nisbah Kewangan'}</div>
@@ -7201,14 +4538,14 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
             <tr><th colspan="3">${isEN ? 'Profitability' : 'Keberuntungan'}</th></tr>
             <tr><td>${isEN ? 'Gross Profit Margin' : 'Margin Untung Kasar'}</td><td class="r b">${fmtP(R.gpM)}</td><td style="width:65px">${bar(Math.max(0,R.gpM),'#10b981')}</td></tr>
             <tr><td>${isEN ? 'Net Profit Margin' : 'Margin Untung Bersih'}</td><td class="r b" style="${R.npM>=0?'color:#059669':'color:#dc2626'}">${fmtP(R.npM)}</td><td>${bar(Math.max(0,R.npM), R.npM>=0?BRAND:'#ef4444')}</td></tr>
-            <tr><td>${isEN ? 'Return on Equity' : 'Pulangan Ekuiti'}</td><td class="r b">${fmtP(R.roe)}</td><td>${bar(Math.max(0,R.roe/30*100),BRAND)}</td></tr>
-            <tr><td>${isEN ? 'Return on Assets' : 'Pulangan Aset'}</td><td class="r b">${fmtP(R.roa)}</td><td>${bar(Math.max(0,R.roa/20*100),BRAND)}</td></tr>
+            <tr><td>${isEN ? 'Return on Closing Equity' : 'Pulangan Ekuiti Penutup'}</td><td class="r b">${fmtP(R.roe)}</td><td>${bar(Math.max(0,R.roe/30*100),BRAND)}</td></tr>
+            <tr><td>${isEN ? 'Return on Closing Assets' : 'Pulangan Aset Penutup'}</td><td class="r b">${fmtP(R.roa)}</td><td>${bar(Math.max(0,R.roa/20*100),BRAND)}</td></tr>
             <tr><th colspan="3">${isEN ? 'Liquidity' : 'Kecairan'}</th></tr>
-            <tr><td>${isEN ? 'Current Ratio' : 'Nisbah Semasa'}</td><td class="r b" style="${R.cr>=1?'color:#059669':'color:#dc2626'}">${R.cr.toFixed(2)}x</td><td>${bar(Math.min(R.cr/2*100,100), R.cr>=1?'#10b981':'#ef4444')}</td></tr>
-            <tr><td>${isEN ? 'Quick Ratio' : 'Nisbah Cepat'}</td><td class="r b" style="${R.qr>=1?'color:#059669':'color:#dc2626'}">${R.qr.toFixed(2)}x</td><td>${bar(Math.min(R.qr/2*100,100), R.qr>=1?'#10b981':'#ef4444')}</td></tr>
+            <tr><td>${isEN ? 'Current Ratio' : 'Nisbah Semasa'}</td><td class="r b" >${R.cr == null ? '—' : R.cr.toFixed(2) + '×'}</td><td>${bar(Math.min(R.cr/2*100,100), BRAND)}</td></tr>
+            <tr><td>${isEN ? 'Quick Ratio' : 'Nisbah Cepat'}</td><td class="r b" >${R.qr == null ? '—' : R.qr.toFixed(2) + '×'}</td><td>${bar(Math.min(R.qr/2*100,100), BRAND)}</td></tr>
             <tr><td>${isEN ? 'Working Capital' : 'Modal Kerja'}</td><td class="r b" style="${R.wc>=0?'color:#059669':'color:#dc2626'}">RM ${fmtN(R.wc)}</td><td></td></tr>
             <tr><th colspan="3">${isEN ? 'Leverage' : 'Leveraj'}</th></tr>
-            <tr><td>${isEN ? 'Debt-to-Equity' : 'Hutang/Ekuiti'}</td><td class="r b" style="${R.de<=1?'color:#059669':'color:#f59e0b'}">${R.de.toFixed(2)}x</td><td>${bar(Math.min(R.de/2*100,100), R.de<=1?'#10b981':'#f59e0b')}</td></tr>
+            <tr><td>${isEN ? 'Total Liabilities / Closing Equity' : 'Jumlah Liabiliti / Ekuiti Penutup'}</td><td class="r b" >${R.de == null ? '—' : R.de.toFixed(2) + '×'}</td><td>${bar(Math.min(R.de/2*100,100), BRAND)}</td></tr>
             ${R.dso > 0 ? `<tr><th colspan="3">${isEN ? 'Efficiency' : 'Kecekapan'}</th></tr><tr><td>${isEN ? 'Days Sales Outstanding' : 'Hari Jualan Tertunggak'}</td><td class="r b">${R.dso.toFixed(0)}d</td><td></td></tr>${R.dpo > 0 ? `<tr><td>${isEN ? 'Days Payable Outstanding' : 'Hari Hutang Tertunggak'}</td><td class="r b">${R.dpo.toFixed(0)}d</td><td></td></tr>` : ''}` : ''}
           </table>
         </div>
@@ -7482,6 +4819,8 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
       </div>`;
     }
 
+    const planning = managementPlanningHtml(isEN, amount => amount == null ? '—' : amount.toLocaleString('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+    if (planning) html += '<div class="pg">' + phdr(isEN ? 'Management planning' : 'Perancangan pengurusan', periodFor) + planning + '</div>';
     return html + '</body></html>';
   };
 
@@ -7540,20 +4879,9 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
       });
       
       // Add narrative insights
-      const insights = [];
-      if (ratios.gpMargin >= 30) insights.push(isEN ? '✓ Strong gross margin above 30%' : '✓ Margin kasar kukuh melebihi 30%');
-      else if (ratios.gpMargin < 20) insights.push(isEN ? '⚠ Gross margin below 20% needs attention' : '⚠ Margin kasar di bawah 20% perlu perhatian');
-      if (ratios.currentRatio == null) insights.push(isEN ? '✓ No current liabilities (N/A ratio)' : '✓ Tiada liabiliti semasa (nisbah N/A)');
-      else if (ratios.currentRatio >= 1.5) insights.push(isEN ? '✓ Healthy liquidity position' : '✓ Kedudukan kecairan sihat');
-      else if (ratios.currentRatio < 1) insights.push(isEN ? '⚠ Current ratio below 1 - liquidity risk' : '⚠ Nisbah semasa di bawah 1 - risiko kecairan');
-      if (arAgeing.over90 > arAgeing.total * 0.2) insights.push(isEN ? '⚠ High overdue receivables (>20%)' : '⚠ Penghutang tertunggak tinggi (>20%)');
-      if (ratios.debtToEquity > 2) insights.push(isEN ? '⚠ High leverage - debt/equity > 2' : '⚠ Leveraj tinggi - hutang/ekuiti > 2');
-      
-      slide.addText(isEN ? 'Key Insights:' : 'Pandangan Utama:', { x: 0.3, y: 2.5, w: 9.4, h: 0.4, fontSize: 14, bold: true, color: '1e3a8a' });
-      insights.forEach((insight, i) => {
-        slide.addText(insight, { x: 0.5, y: 2.9 + (i * 0.35), w: 9, h: 0.35, fontSize: 11, color: insight.startsWith('✓') ? '059669' : 'dc2626' });
-      });
-      
+      slide.addText(isEN ? 'Unaudited figures from the generated statements. No external benchmarks applied.' :
+        'Angka tidak diaudit daripada penyata yang dijana. Tiada penanda aras luaran.', { x: 0.5, y: 3, w: 9, h: 0.4, fontSize: 11, color: '475569' });
+
       // Slide 3: P&L
       slide = pptx.addSlide();
       slide.addText(isEN ? 'Profit & Loss Summary' : 'Ringkasan Untung Rugi', { x: 0.3, y: 0.3, w: 9.4, h: 0.5, fontSize: 24, bold: true, color: '1e3a8a' });
@@ -7574,11 +4902,11 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
       slide.addText(isEN ? 'Financial Ratios' : 'Nisbah Kewangan', { x: 0.3, y: 0.3, w: 9.4, h: 0.5, fontSize: 24, bold: true, color: '1e3a8a' });
       
       const ratioRows = [
-        [isEN ? 'Current Ratio' : 'Nisbah Semasa', fmtR(ratios.currentRatio), ratios.currentRatio == null ? 'N/A' : ratios.currentRatio >= 1 ? '✓' : '⚠'],
-        [isEN ? 'Quick Ratio' : 'Nisbah Cepat', fmtR(ratios.quickRatio), ratios.quickRatio == null ? 'N/A' : ratios.quickRatio >= 1 ? '✓' : '⚠'],
-        [isEN ? 'Debt to Equity' : 'Hutang/Ekuiti', fmtR(ratios.debtToEquity), ratios.debtToEquity <= 1 ? '✓' : '⚠'],
-        [isEN ? 'Return on Equity' : 'Pulangan Ekuiti', fmtPct(ratios.roe), ratios.roe >= 10 ? '✓' : '⚠'],
-        [isEN ? 'Working Capital' : 'Modal Kerja', `RM ${fmtNum(ratios.workingCapital)}`, ratios.workingCapital >= 0 ? '✓' : '⚠']
+        [isEN ? 'Current Ratio' : 'Nisbah Semasa', fmtR(ratios.currentRatio)],
+        [isEN ? 'Quick Ratio' : 'Nisbah Cepat', fmtR(ratios.quickRatio)],
+        [isEN ? 'Debt to Equity' : 'Hutang/Ekuiti', fmtR(ratios.debtToEquity)],
+        [isEN ? 'Return on Equity' : 'Pulangan Ekuiti', fmtPct(ratios.roe)],
+        [isEN ? 'Working Capital' : 'Modal Kerja', `RM ${fmtNum(ratios.workingCapital)}`]
       ];
       
       slide.addTable(ratioRows, { x: 0.5, y: 1, w: 6, colW: [3, 1.5, 1], border: { pt: 0.5, color: 'e5e7eb' }, fontFace: 'Arial', fontSize: 11 });
@@ -7617,913 +4945,28 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
 
   // ===================== END FULL FS EXPORT PATCH =====================
 
-  // Generate Word Document (using Word-compatible HTML format)
-  const generateWordDoc = (lang) => {
-    if (!res) {
-      alert('Please generate financial statements first before exporting.');
-      return;
-    }
-    
-    const coName = companyName || 'Company Name';
-    const coReg = companyRegNo || '____________';
-    const stdName = config?.fullStandard || 'Malaysian Private Entities Reporting Standard';
-    const isEN = lang === 'EN';
-    
-    const fmtNum = (n) => {
-      if (n === undefined || n === null) return '-';
-      return Number(n).toLocaleString('en-MY', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-    };
-    
-    const fmtBracket = (n) => {
-      if (n === undefined || n === null) return '-';
-      return n < 0 ? '(' + fmtNum(Math.abs(n)) + ')' : fmtNum(n);
-    };
-    
-    // BUG-10 FIX: Pre-compute note numbers so adding/removing optional sections
-    // only requires updating this block, not hunting ternaries throughout the template
-    const _noteBase = 10; // first optional note starts at 10
-    const _hasBorrowings = res.bs.borr > 0;
-    const noteN = {
-      borrowings:   _hasBorrowings ? _noteBase : null,
-      revenue:      _hasBorrowings ? _noteBase + 1 : _noteBase,
-      relatedParty: _hasBorrowings ? _noteBase + 2 : _noteBase + 1,
-    };
-
-    // Create Word-compatible HTML (Microsoft Word can open this as a .doc file)
-    const wordHtml = `
-<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-<!--[if gte mso 9]>
-<xml>
-<w:WordDocument>
-<w:View>Print</w:View>
-<w:Zoom>100</w:Zoom>
-</w:WordDocument>
-</xml>
-<![endif]-->
-<style>
-@page { size: A4; margin: 2cm; }
-@media print { 
-  .page-break { page-break-after: always; } 
-  h1, h2, h3 { page-break-after: avoid; }
-  table { page-break-inside: avoid; }
-}
-body { font-family: "Times New Roman", Times, serif; font-size: 11pt; line-height: 1.4; }
-.page-break { page-break-after: always; page-break-before: auto; }
-.section { page-break-before: always; }
-.center { text-align: center; }
-.right { text-align: right; }
-.bold { font-weight: bold; }
-h1 { font-size: 18pt; font-weight: bold; text-align: center; margin: 0; page-break-after: avoid; page-break-inside: avoid; }
-h2 { font-size: 14pt; font-weight: bold; text-align: center; margin: 10px 0; page-break-after: avoid; page-break-inside: avoid; }
-h3 { font-size: 12pt; font-weight: bold; margin: 20px 0 10px 0; page-break-after: avoid; page-break-inside: avoid; }
-table { width: 100%; border-collapse: collapse; margin: 15px 0; page-break-inside: avoid; }
-table.fs td { padding: 4px 8px; vertical-align: top; }
-table.fs .amt { text-align: right; width: 120px; }
-table.fs .note { text-align: center; width: 50px; }
-.underline { border-bottom: 1px solid #000; }
-.double-underline { border-bottom: 3px double #000; }
-.indent { padding-left: 20px; }
-.spacer { height: 30px; }
-.cover-spacer { height: 120px; }
-.keep-together { page-break-inside: avoid; }
-.notes-integral { font-size: 9pt; font-style: italic; margin-top: 15px; }
-p { margin: 8px 0; }
-</style>
-<title>${coName} - Financial Statements ${currentYear}</title>
-</head>
-<body>
-
-<!-- COVER PAGE -->
-<div class="center">
-<div class="cover-spacer"></div>
-<h1 style="font-size: 24pt;">${coName.toUpperCase()}</h1>
-<p>(${isEN ? 'Registration No.' : 'No. Pendaftaran'}: ${coReg})</p>
-<p>(${isEN ? 'Incorporation to be verified' : 'Pemerbadanan untuk disahkan'})</p>
-<div class="cover-spacer"></div>
-<h1 style="font-size: 20pt;">${isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN'}</h1>
-<p style="font-size: 14pt;">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'}</p>
-<p style="font-size: 16pt; font-weight: bold;">${fyeDisplay.toUpperCase()}</p>
-<div class="cover-spacer"></div>
-<p style="font-style: italic;">${stdName}</p>
-</div>
-<div class="page-break"></div>
-
-<!-- STATEMENT OF FINANCIAL POSITION -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'STATEMENT OF FINANCIAL POSITION' : 'PENYATA KEDUDUKAN KEWANGAN'}</h2>
-<p class="center">${isEN ? 'AS AT' : 'PADA'} ${fyeDisplay.toUpperCase()}</p>
-
-<table class="fs">
-<tr>
-<td style="width: 50%;"></td>
-<td class="amt bold">${currentYear}</td>
-<td class="amt bold">${priorFSYear}</td>
-</tr>
-<tr>
-<td></td>
-<td class="amt bold">RM</td>
-<td class="amt bold">RM</td>
-</tr>
-<tr><td colspan="3" class="bold">${isEN ? 'ASSETS' : 'ASET'}</td></tr>
-<tr><td class="bold">${isEN ? 'Non-Current Assets' : 'Aset Bukan Semasa'}</td><td></td><td></td></tr>
-<tr>
-<td class="indent">${isEN ? 'Property, plant and equipment' : 'Hartanah, loji dan peralatan'}</td>
-<td class="amt">${fmtNum(res.bs.ppe)}</td>
-<td class="amt">${fmtNum(res.bs.py_ppe)}</td>
-</tr>
-<tr>
-<td></td>
-<td class="amt underline bold">${fmtNum(res.bs.totNCA)}</td>
-<td class="amt underline">${fmtNum(res.bs.py_totNCA)}</td>
-</tr>
-<tr><td class="bold">${isEN ? 'Current Assets' : 'Aset Semasa'}</td><td></td><td></td></tr>
-<tr>
-<td class="indent">${isEN ? 'Inventories' : 'Inventori'}</td>
-<td class="amt">${fmtNum(res.bs.inv)}</td>
-<td class="amt">${fmtNum(res.bs.py_inv)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Trade receivables' : 'Penghutang perdagangan'}</td>
-<td class="amt">${fmtNum(res.bs.tr)}</td>
-<td class="amt">${fmtNum(res.bs.py_tr)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Other receivables' : 'Penghutang lain'}</td>
-<td class="amt">${fmtNum(res.bs.or)}</td>
-<td class="amt">${fmtNum(res.bs.py_or)}</td>
-</tr>
-${res.bs.taxPrepaid > 0 ? `<tr>
-<td class="indent">${isEN ? 'Tax prepaid' : 'Cukai prabayar'}</td>
-<td class="amt">${fmtNum(res.bs.taxPrepaid)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-<tr>
-<td class="indent">${isEN ? 'Cash and bank balances' : 'Tunai dan baki bank'}</td>
-<td class="amt">${fmtNum(res.bs.cash)}</td>
-<td class="amt">${fmtNum(res.bs.py_cash)}</td>
-</tr>
-<tr>
-<td></td>
-<td class="amt underline bold">${fmtNum(res.bs.totCA)}</td>
-<td class="amt underline">${fmtNum(res.bs.py_totCA)}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'TOTAL ASSETS' : 'JUMLAH ASET'}</td>
-<td class="amt double-underline bold">${fmtNum(res.bs.totA)}</td>
-<td class="amt double-underline bold">${fmtNum(res.bs.py_totA)}</td>
-</tr>
-<tr><td class="spacer" colspan="3"></td></tr>
-<tr><td colspan="3" class="bold">${isEN ? 'EQUITY AND LIABILITIES' : 'EKUITI DAN LIABILITI'}</td></tr>
-<tr><td class="bold">${isEN ? 'Equity' : 'Ekuiti'}</td><td></td><td></td></tr>
-<tr>
-<td class="indent">${isEN ? 'Share capital' : 'Modal saham'}</td>
-<td class="amt">${fmtNum(res.bs.cap)}</td>
-<td class="amt">${fmtNum(res.bs.py_cap)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Retained earnings' : 'Pendapatan tertahan'}</td>
-<td class="amt">${fmtNum(res.bs.ret + res.bs.cyp)}</td>
-<td class="amt">${fmtNum(res.bs.py_ret)}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Total Equity' : 'Jumlah Ekuiti'}</td>
-<td class="amt underline bold">${fmtNum(res.bs.totE)}</td>
-<td class="amt underline">${fmtNum(res.bs.py_totE)}</td>
-</tr>
-<tr><td class="bold">${isEN ? 'Current Liabilities' : 'Liabiliti Semasa'}</td><td></td><td></td></tr>
-<tr>
-<td class="indent">${isEN ? 'Trade payables' : 'Pemiutang perdagangan'}</td>
-<td class="amt">${fmtNum(res.bs.tp)}</td>
-<td class="amt">${fmtNum(res.bs.py_tp)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Other payables and accruals' : 'Pemiutang lain dan akruan'}</td>
-<td class="amt">${fmtNum(res.bs.op)}</td>
-<td class="amt">${fmtNum(res.bs.py_op)}</td>
-</tr>
-${res.bs.taxPay > 0 ? `<tr>
-<td class="indent">${isEN ? 'Tax payable' : 'Cukai kena bayar'}</td>
-<td class="amt">${fmtNum(res.bs.taxPay)}</td>
-<td class="amt">${fmtNum(res.bs.py_taxPay)}</td>
-</tr>` : ''}
-${res.bs.borr > 0 ? `<tr>
-<td class="indent">${isEN ? 'Borrowings' : 'Pinjaman'}</td>
-<td class="amt">${fmtNum(res.bs.borr)}</td>
-<td class="amt">${fmtNum(res.bs.py_borr)}</td>
-</tr>` : ''}
-<tr>
-<td class="bold">${isEN ? 'Total Liabilities' : 'Jumlah Liabiliti'}</td>
-<td class="amt underline bold">${fmtNum(res.bs.totL)}</td>
-<td class="amt underline">${fmtNum(res.bs.py_totL)}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'TOTAL EQUITY AND LIABILITIES' : 'JUMLAH EKUITI DAN LIABILITI'}</td>
-<td class="amt double-underline bold">${fmtNum(res.bs.totE + res.bs.totL)}</td>
-<td class="amt double-underline bold">${fmtNum((res.bs.py_totE || 0) + (res.bs.py_totL || 0))}</td>
-</tr>
-</table>
-<p class="notes-integral">${isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'}</p>
-<div class="page-break"></div>
-
-<!-- STATEMENT OF PROFIT OR LOSS -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'STATEMENT OF PROFIT OR LOSS AND OTHER COMPREHENSIVE INCOME' : 'PENYATA UNTUNG RUGI DAN PENDAPATAN KOMPREHENSIF LAIN'}</h2>
-<p class="center">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'} ${fyeDisplay.toUpperCase()}</p>
-
-<table class="fs">
-<tr>
-<td style="width: 50%;"></td>
-<td class="amt bold">${currentYear}</td>
-<td class="amt bold">${priorFSYear}</td>
-</tr>
-<tr>
-<td></td>
-<td class="amt bold">RM</td>
-<td class="amt bold">RM</td>
-</tr>
-<tr>
-<td>${isEN ? 'Revenue' : 'Hasil'}</td>
-<td class="amt">${fmtNum(res.is.rev)}</td>
-<td class="amt">${fmtNum(res.is.py_rev)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Cost of sales' : 'Kos jualan'}</td>
-<td class="amt">${fmtBracket(-res.is.cos)}</td>
-<td class="amt">${fmtBracket(-(res.is.py_cos || 0))}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Gross profit' : 'Untung kasar'}</td>
-<td class="amt underline bold">${fmtNum(res.is.gp)}</td>
-<td class="amt underline">${fmtNum(res.is.py_gp)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Other income' : 'Pendapatan lain'}</td>
-<td class="amt">${fmtNum(res.is.oi)}</td>
-<td class="amt">${fmtNum(res.is.py_oi)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Administrative expenses' : 'Perbelanjaan pentadbiran'}</td>
-<td class="amt">${fmtBracket(-res.is.adm)}</td>
-<td class="amt">${fmtBracket(-(res.is.py_adm || 0))}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Finance costs' : 'Kos kewangan'}</td>
-<td class="amt">${fmtBracket(-res.is.fin)}</td>
-<td class="amt">${fmtBracket(-(res.is.py_fin || 0))}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Profit before taxation' : 'Untung sebelum cukai'}</td>
-<td class="amt underline bold">${fmtNum(res.is.pbt)}</td>
-<td class="amt underline">${fmtNum(res.is.py_pbt)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Taxation' : 'Cukai'}</td>
-<td class="amt">${fmtBracket(-res.is.tax)}</td>
-<td class="amt">${fmtBracket(-(res.is.py_tax || 0))}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Profit for the financial year' : 'Untung bagi tahun kewangan'}</td>
-<td class="amt underline bold">${fmtNum(res.is.np)}</td>
-<td class="amt underline">${fmtNum(res.is.py_np)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Other comprehensive income' : 'Pendapatan komprehensif lain'}</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Total comprehensive income for the year' : 'Jumlah pendapatan komprehensif bagi tahun'}</td>
-<td class="amt double-underline bold">${fmtNum(res.is.np)}</td>
-<td class="amt double-underline bold">${fmtNum(res.is.py_np)}</td>
-</tr>
-</table>
-<p style="font-size: 9pt; font-style: italic; margin-top: 15px;">${isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'}</p>
-<div class="page-break"></div>
-
-<!-- STATEMENT OF CHANGES IN EQUITY -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'STATEMENT OF CHANGES IN EQUITY' : 'PENYATA PERUBAHAN EKUITI'}</h2>
-<p class="center">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'} ${fyeDisplay.toUpperCase()}</p>
-
-<table class="fs">
-<tr>
-<td style="width: 40%;"></td>
-<td class="amt bold">${isEN ? 'Share Capital' : 'Modal Saham'}</td>
-<td class="amt bold">${isEN ? 'Retained Earnings' : 'Pendapatan Tertahan'}</td>
-<td class="amt bold">${isEN ? 'Total' : 'Jumlah'}</td>
-</tr>
-<tr>
-<td></td>
-<td class="amt bold">RM</td>
-<td class="amt bold">RM</td>
-<td class="amt bold">RM</td>
-</tr>
-<tr>
-<td>${isEN ? 'Balance at 1 January' : 'Baki pada 1 Januari'} ${priorFSYear}</td>
-<td class="amt">${fmtNum(res.bs.py_cap)}</td>
-<td class="amt">${fmtNum((res.bs.py_ret || 0) - (res.is.py_np || 0))}</td>
-<td class="amt">${fmtNum((res.bs.py_totE || 0) - (res.is.py_np || 0))}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Profit for the year' : 'Keuntungan bagi tahun'}</td>
-<td class="amt">-</td>
-<td class="amt">${fmtNum(res.is.py_np)}</td>
-<td class="amt">${fmtNum(res.is.py_np)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Other comprehensive income' : 'Pendapatan komprehensif lain'}</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Balance at 31 December' : 'Baki pada 31 Disember'} ${priorFSYear}</td>
-<td class="amt underline bold">${fmtNum(res.bs.py_cap)}</td>
-<td class="amt underline bold">${fmtNum(res.bs.py_ret)}</td>
-<td class="amt underline bold">${fmtNum(res.bs.py_totE)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Profit for the year' : 'Keuntungan bagi tahun'}</td>
-<td class="amt">-</td>
-<td class="amt">${fmtNum(res.is.np)}</td>
-<td class="amt">${fmtNum(res.is.np)}</td>
-</tr>
-<tr>
-<td class="indent">${isEN ? 'Other comprehensive income' : 'Pendapatan komprehensif lain'}</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'Balance at 31 December' : 'Baki pada 31 Disember'} ${currentYear}</td>
-<td class="amt double-underline bold">${fmtNum(res.bs.cap)}</td>
-<td class="amt double-underline bold">${fmtNum(res.bs.ret + res.bs.cyp)}</td>
-<td class="amt double-underline bold">${fmtNum(res.bs.totE)}</td>
-</tr>
-</table>
-<p style="font-size: 9pt; font-style: italic; margin-top: 15px;">${isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'}</p>
-<div class="page-break"></div>
-
-<!-- STATEMENT OF CASH FLOWS -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'STATEMENT OF CASH FLOWS' : 'PENYATA ALIRAN TUNAI'}</h2>
-<p class="center">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'} ${fyeDisplay.toUpperCase()}</p>
-
-<table class="fs">
-<tr>
-<td style="width: 60%;"></td>
-<td class="amt bold">${currentYear}</td>
-<td class="amt bold">${priorFSYear}</td>
-</tr>
-<tr>
-<td></td>
-<td class="amt bold">RM</td>
-<td class="amt bold">RM</td>
-</tr>
-<tr><td colspan="3" class="bold">${isEN ? 'CASH FLOWS FROM OPERATING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI OPERASI'}</td></tr>
-<tr>
-<td class="indent">${isEN ? 'Profit before taxation' : 'Untung sebelum cukai'}</td>
-<td class="amt">${fmtNum(res.cf.pbt)}</td>
-<td class="amt">${fmtNum(res.is.py_pbt || 0)}</td>
-</tr>
-<tr><td class="indent">${isEN ? 'Adjustments for:' : 'Pelarasan untuk:'}</td><td></td><td></td></tr>
-<tr>
-<td class="indent indent">${isEN ? 'Depreciation of property, plant and equipment' : 'Susut nilai hartanah, loji dan peralatan'}</td>
-<td class="amt">${fmtNum(res.cf.adjustments.depreciation)}</td>
-<td class="amt">-</td>
-</tr>
-${res.cf.adjustments.interestExpense > 0 ? `<tr>
-<td class="indent indent">${isEN ? 'Interest expense' : 'Perbelanjaan faedah'}</td>
-<td class="amt">${fmtNum(res.cf.adjustments.interestExpense)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.adjustments.interestIncome !== 0 ? `<tr>
-<td class="indent indent">${isEN ? 'Interest income' : 'Pendapatan faedah'}</td>
-<td class="amt">${fmtBracket(res.cf.adjustments.interestIncome)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-<tr>
-<td class="bold indent">${isEN ? 'Operating profit before working capital changes' : 'Keuntungan operasi sebelum perubahan modal kerja'}</td>
-<td class="amt underline">${fmtNum(res.cf.pbt + res.cf.totalAdjustments)}</td>
-<td class="amt">-</td>
-</tr>
-${res.cf.workingCapitalChanges.inventory !== 0 ? `<tr>
-<td class="indent">${isEN ? '(Increase)/Decrease in inventories' : '(Pertambahan)/Pengurangan dalam inventori'}</td>
-<td class="amt">${fmtBracket(res.cf.workingCapitalChanges.inventory)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.workingCapitalChanges.tradeReceivables !== 0 ? `<tr>
-<td class="indent">${isEN ? '(Increase)/Decrease in trade and other receivables' : '(Pertambahan)/Pengurangan dalam penghutang perdagangan dan lain-lain'}</td>
-<td class="amt">${fmtBracket(res.cf.workingCapitalChanges.tradeReceivables + res.cf.workingCapitalChanges.otherReceivables)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.workingCapitalChanges.tradePayables !== 0 || res.cf.workingCapitalChanges.otherPayables !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Increase/(Decrease) in trade and other payables' : 'Pertambahan/(Pengurangan) dalam pemiutang perdagangan dan lain-lain'}</td>
-<td class="amt">${fmtBracket(res.cf.workingCapitalChanges.tradePayables + res.cf.workingCapitalChanges.otherPayables)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-<tr>
-<td class="bold indent">${isEN ? 'Cash generated from operations' : 'Tunai dijana daripada operasi'}</td>
-<td class="amt underline">${fmtNum(res.cf.cashFromOperations)}</td>
-<td class="amt">-</td>
-</tr>
-${res.cf.taxPaid !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Tax paid' : 'Cukai dibayar'}</td>
-<td class="amt">${fmtBracket(res.cf.taxPaid)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-<tr>
-<td class="bold">${isEN ? 'Net cash from operating activities' : 'Tunai bersih daripada aktiviti operasi'}</td>
-<td class="amt underline bold">${fmtNum(res.cf.netOperating)}</td>
-<td class="amt">-</td>
-</tr>
-<tr><td class="spacer" colspan="3"></td></tr>
-<tr><td colspan="3" class="bold">${isEN ? 'CASH FLOWS FROM INVESTING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI PELABURAN'}</td></tr>
-${res.cf.ppePurchases !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Purchase of property, plant and equipment' : 'Pembelian hartanah, loji dan peralatan'}</td>
-<td class="amt">${fmtBracket(res.cf.ppePurchases)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.ppeDisposals !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Proceeds from disposal of property, plant and equipment' : 'Hasil daripada pelupusan hartanah, loji dan peralatan'}</td>
-<td class="amt">${fmtNum(res.cf.ppeDisposals)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.interestReceived !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Interest received' : 'Faedah diterima'}</td>
-<td class="amt">${fmtNum(res.cf.interestReceived)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.netInvesting === 0 ? `<tr>
-<td class="indent" style="font-style: italic; color: #666;">${isEN ? 'No investing activities during the year' : 'Tiada aktiviti pelaburan dalam tahun'}</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-</tr>` : ''}
-<tr>
-<td class="bold">${isEN ? 'Net cash used in investing activities' : 'Tunai bersih digunakan dalam aktiviti pelaburan'}</td>
-<td class="amt underline bold">${fmtBracket(res.cf.netInvesting)}</td>
-<td class="amt">-</td>
-</tr>
-<tr><td class="spacer" colspan="3"></td></tr>
-<tr><td colspan="3" class="bold">${isEN ? 'CASH FLOWS FROM FINANCING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI PEMBIAYAAN'}</td></tr>
-${res.cf.loanProceeds !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Proceeds from borrowings' : 'Penerimaan daripada pinjaman'}</td>
-<td class="amt">${fmtNum(res.cf.loanProceeds)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.loanRepayments !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Repayment of borrowings' : 'Bayaran balik pinjaman'}</td>
-<td class="amt">${fmtBracket(res.cf.loanRepayments)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.capitalInjection !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Proceeds from issuance of shares' : 'Penerimaan daripada terbitan saham'}</td>
-<td class="amt">${fmtNum(res.cf.capitalInjection)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.dividendsPaid !== 0 ? `<tr>
-<td class="indent">${isEN ? 'Dividends paid' : 'Dividen dibayar'}</td>
-<td class="amt">${fmtBracket(res.cf.dividendsPaid)}</td>
-<td class="amt">-</td>
-</tr>` : ''}
-${res.cf.netFinancing === 0 ? `<tr>
-<td class="indent" style="font-style: italic; color: #666;">${isEN ? 'No financing activities during the year' : 'Tiada aktiviti pembiayaan dalam tahun'}</td>
-<td class="amt">-</td>
-<td class="amt">-</td>
-</tr>` : ''}
-<tr>
-<td class="bold">${isEN ? 'Net cash from financing activities' : 'Tunai bersih daripada aktiviti pembiayaan'}</td>
-<td class="amt underline bold">${fmtBracket(res.cf.netFinancing)}</td>
-<td class="amt">-</td>
-</tr>
-<tr><td class="spacer" colspan="3"></td></tr>
-<tr>
-<td class="bold">${isEN ? 'NET INCREASE/(DECREASE) IN CASH AND CASH EQUIVALENTS' : 'PERTAMBAHAN/(PENGURANGAN) BERSIH DALAM TUNAI DAN SETARA TUNAI'}</td>
-<td class="amt underline">${fmtBracket(res.cf.netChangeInCash)}</td>
-<td class="amt">-</td>
-</tr>
-<tr>
-<td>${isEN ? 'Cash and cash equivalents at beginning of year' : 'Tunai dan setara tunai pada awal tahun'}</td>
-<td class="amt">${fmtNum(res.cf.openingCash)}</td>
-<td class="amt">${fmtNum(res.bs.py_cash || 0)}</td>
-</tr>
-<tr>
-<td class="bold">${isEN ? 'CASH AND CASH EQUIVALENTS AT END OF YEAR' : 'TUNAI DAN SETARA TUNAI PADA AKHIR TAHUN'}</td>
-<td class="amt double-underline bold">${fmtNum(res.cf.closingCash)}</td>
-<td class="amt double-underline bold">${fmtNum(res.cf.openingCash)}</td>
-</tr>
-</table>
-<p style="font-size: 9pt; font-style: italic; margin-top: 15px;">${isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'}</p>
-<div class="page-break"></div>
-
-<!-- NOTES TO THE FINANCIAL STATEMENTS -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'NOTES TO THE FINANCIAL STATEMENTS' : 'NOTA-NOTA KEPADA PENYATA KEWANGAN'}</h2>
-<p class="center">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'} ${fyeDisplay.toUpperCase()}</p>
-
-<h3>1. ${isEN ? 'CORPORATE INFORMATION' : 'MAKLUMAT KORPORAT'}</h3>
-<p>${isEN ? 'Registration, domicile and principal activities: to be verified by the preparer.' : 'Pendaftaran, domisil dan aktiviti utama: untuk disahkan oleh penyedia.'}</p>
-<p><strong>${draftReportLabel(isEN)}</strong></p>
-
-<h3>2. ${isEN ? 'BASIS OF PREPARATION' : 'ASAS PENYEDIAAN'}</h3>
-<p><strong>(a) ${isEN ? 'Statement of compliance' : 'Penyata pematuhan'}</strong></p>
-<p>${isEN 
-  ? 'Selected reporting framework (compliance not verified): ' + stdName + '.'
-  : 'Rangka kerja pelaporan dipilih (pematuhan belum disahkan): ' + stdName + '.'}</p>
-<p><strong>(b) ${isEN ? 'Basis of measurement' : 'Asas pengukuran'}</strong></p>
-<p>${isEN
-  ? 'The financial statements have been prepared under the historical cost convention.'
-  : 'Penyata kewangan telah disediakan di bawah konvensyen kos sejarah.'}</p>
-<p><strong>(c) ${isEN ? 'Functional and presentation currency' : 'Mata wang fungsian dan pembentangan'}</strong></p>
-<p>${isEN
-  ? 'The financial statements are presented in Ringgit Malaysia (RM), which is the Company\'s functional currency.'
-  : 'Penyata kewangan dibentangkan dalam Ringgit Malaysia (RM), yang merupakan mata wang fungsian Syarikat.'}</p>
-
-<h3>3. ${isEN ? 'SIGNIFICANT ACCOUNTING POLICIES' : 'DASAR PERAKAUNAN PENTING'}</h3>
-<p><strong>(a) ${isEN ? 'Revenue recognition' : 'Pengiktirafan hasil'}</strong></p>
-<p>${isEN
-  ? 'Revenue is measured at the fair value of the consideration received or receivable for goods sold and services rendered in the ordinary course of business.'
-  : 'Hasil diukur pada nilai saksama balasan yang diterima atau akan diterima untuk barangan yang dijual dan perkhidmatan yang diberikan dalam perjalanan biasa perniagaan.'}</p>
-
-<p><strong>(b) ${isEN ? 'Property, plant and equipment' : 'Hartanah, loji dan peralatan'}</strong></p>
-<p>${isEN
-  ? 'Property, plant and equipment are stated at cost less accumulated depreciation and impairment losses. Depreciation is calculated using the straight-line method to allocate the cost of assets over their estimated useful lives.'
-  : 'Hartanah, loji dan peralatan dinyatakan pada kos ditolak susut nilai terkumpul dan kerugian rosot nilai. Susut nilai dikira menggunakan kaedah garis lurus untuk memperuntukkan kos aset sepanjang anggaran hayat berguna.'}</p>
-
-<p><strong>(c) ${isEN ? 'Inventories' : 'Inventori'}</strong></p>
-<p>${isEN
-  ? 'Inventories are stated at the lower of cost and net realisable value. Cost is determined using the first-in, first-out method.'
-  : 'Inventori dinyatakan pada nilai yang lebih rendah antara kos dan nilai boleh direalisasi bersih. Kos ditentukan menggunakan kaedah masuk-dahulu, keluar-dahulu.'}</p>
-
-<p><strong>(d) ${isEN ? 'Financial instruments' : 'Instrumen kewangan'}</strong></p>
-<p>${isEN
-  ? 'Financial assets and financial liabilities are recognised when the Company becomes a party to the contractual provisions of the instruments. They are measured initially at fair value plus transaction costs.'
-  : 'Aset kewangan dan liabiliti kewangan diiktiraf apabila Syarikat menjadi pihak kepada peruntukan kontrak instrumen tersebut. Ia diukur pada mulanya pada nilai saksama ditambah kos transaksi.'}</p>
-
-<h3>4. ${isEN ? 'TAXATION' : 'CUKAI'}</h3>
-<p>${isEN
-  ? 'Malaysian income tax is calculated at the statutory tax rate from the estimated assessable profit for the year. The numerical reconciliation between the tax expense and accounting profit is not presented as there are no significant permanent differences.'
-  : 'Cukai pendapatan Malaysia dikira pada kadar cukai berkanun daripada anggaran keuntungan boleh ditaksir bagi tahun tersebut. Penyesuaian berangka antara perbelanjaan cukai dan keuntungan perakaunan tidak dibentangkan kerana tiada perbezaan tetap yang ketara.'}</p>
-
-<h3>5. ${isEN ? 'PROPERTY, PLANT AND EQUIPMENT' : 'HARTANAH, LOJI DAN PERALATAN'}</h3>
-<table class="fs" style="border-collapse: collapse;">
-<tr style="border-bottom: 1px solid #000;">
-<td style="width: 50%; padding: 5px;">${isEN ? 'At cost' : 'Pada kos'}</td>
-<td class="amt" style="padding: 5px;">${fmtNum(res.bs.ppe_cost || (res.bs.ppe + (res.bs.ppe_accDep || subledgerTotals?.ppe?.accDepCF || 0)))}</td>
-</tr>
-<tr style="border-bottom: 1px solid #000;">
-<td style="padding: 5px;">${isEN ? 'Less: Accumulated depreciation' : 'Tolak: Susut nilai terkumpul'}</td>
-<td class="amt" style="padding: 5px;">(${fmtNum(res.bs.ppe_accDep || subledgerTotals?.ppe?.accDepCF || 0)})</td>
-</tr>
-<tr style="border-bottom: 2px solid #000;">
-<td class="bold" style="padding: 5px;">${isEN ? 'Net book value' : 'Nilai buku bersih'}</td>
-<td class="amt bold" style="padding: 5px;">${fmtNum(res.bs.ppe)}</td>
-</tr>
-</table>
-
-<h3>6. ${isEN ? 'TRADE AND OTHER RECEIVABLES' : 'PENGHUTANG PERDAGANGAN DAN LAIN-LAIN'}</h3>
-<table class="fs">
-<tr>
-<td style="width: 50%;">${isEN ? 'Trade receivables' : 'Penghutang perdagangan'}</td>
-<td class="amt">${fmtNum(res.bs.tr)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Other receivables' : 'Penghutang lain'}</td>
-<td class="amt">${fmtNum(res.bs.or)}</td>
-</tr>
-<tr style="border-top: 1px solid #000;">
-<td class="bold">${isEN ? 'Total' : 'Jumlah'}</td>
-<td class="amt bold">${fmtNum(res.bs.tr + res.bs.or)}</td>
-</tr>
-</table>
-
-<h3>7. ${isEN ? 'CASH AND BANK BALANCES' : 'TUNAI DAN BAKI BANK'}</h3>
-<table class="fs">
-<tr>
-<td style="width: 50%;">${isEN ? 'Cash and bank balances' : 'Tunai dan baki bank'}</td>
-<td class="amt">${fmtNum(res.bs.cash)}</td>
-</tr>
-</table>
-
-<h3>8. ${isEN ? 'SHARE CAPITAL' : 'MODAL SAHAM'}</h3>
-<table class="fs">
-<tr>
-<td style="width: 50%;">${isEN ? 'Issued and fully paid ordinary shares' : 'Saham biasa diterbitkan dan berbayar penuh'}</td>
-<td class="amt">${fmtNum(res.bs.cap)}</td>
-</tr>
-</table>
-
-<h3>9. ${isEN ? 'TRADE AND OTHER PAYABLES' : 'PEMIUTANG PERDAGANGAN DAN LAIN-LAIN'}</h3>
-<table class="fs">
-<tr>
-<td style="width: 50%;">${isEN ? 'Trade payables' : 'Pemiutang perdagangan'}</td>
-<td class="amt">${fmtNum(res.bs.tp)}</td>
-</tr>
-<tr>
-<td>${isEN ? 'Other payables and accruals' : 'Pemiutang lain dan akruan'}</td>
-<td class="amt">${fmtNum(res.bs.op)}</td>
-</tr>
-<tr style="border-top: 1px solid #000;">
-<td class="bold">${isEN ? 'Total' : 'Jumlah'}</td>
-<td class="amt bold">${fmtNum(res.bs.tp + res.bs.op)}</td>
-</tr>
-</table>
-
-${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'}</h3>
-<table class="fs">
-<tr>
-<td style="width: 50%;">${isEN ? 'Bank borrowings - secured' : 'Pinjaman bank - bercagar'}</td>
-<td class="amt">${fmtNum(res.bs.borr)}</td>
-</tr>
-</table>` : ''}
-
-<h3>${noteN.revenue}. ${isEN ? 'REVENUE' : 'HASIL'}</h3>
-<table class="fs">
-<tr>
-<td style="width: 50%;">${isEN ? 'Sale of goods and services' : 'Jualan barangan dan perkhidmatan'}</td>
-<td class="amt">${fmtNum(res.is.rev)}</td>
-</tr>
-</table>
-
-<h3>${noteN.relatedParty}. ${isEN ? 'RELATED PARTY DISCLOSURES' : 'PENDEDAHAN PIHAK BERKAITAN'}</h3>
-<p>${isEN
-  ? 'The directors are of the opinion that all transactions with related parties have been entered into in the normal course of business and have been established on terms and conditions that are no less favourable than those with unrelated parties.'
-  : 'Para pengarah berpendapat bahawa semua transaksi dengan pihak berkaitan telah dibuat dalam perjalanan biasa perniagaan dan telah ditetapkan berdasarkan terma dan syarat yang tidak kurang menguntungkan daripada transaksi dengan pihak tidak berkaitan.'}</p>
-
-<div class="page-break"></div>
-
-</body>
-</html>`;
-    
-    console.log('generateWordDoc called, lang:', lang, 'wordHtml length:', wordHtml.length);
-    
-    // Download as .doc file using helper
-    const fileName = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_') + '_FS_' + currentYear + '_' + lang + '.doc';
-    downloadWord(wordHtml, fileName);
-    setShowExportModal(false);
-    setLogs(prev => [...prev, { t: 'ok', m: `✓ Word document ${fileName} downloaded` }]);
-  };
-  
-  // Generate Excel Financial Statements (Professional format with proper styling)
+  // Native Excel draft has the same values, signs and absent comparatives as HTML/Word/PDF.
   const generateExcelFS = (lang) => {
-    if (!res) {
-      alert('Please generate financial statements first before exporting.');
+    const model = getStatutoryDraft(lang);
+    if (!model) return;
+    const wb = XLSX.utils.book_new();
+    for (const item of statutoryDraftWorkbookRows(model)) {
+      const sheet = XLSX.utils.aoa_to_sheet(item.rows);
+      sheet['!cols'] = [{ wch: 64 }, { wch: 25 }, { wch: 25 }, { wch: 25 }];
+      // Use real numeric cells in the workbook, with accounting signs.
+      for (const [cell, value] of Object.entries(sheet)) if (!cell.startsWith('!') && value.t === 'n') {
+        value.z = '#,##0.00;(#,##0.00);0.00';
+      }
+      XLSX.utils.book_append_sheet(wb, sheet, item.name);
+    }
+    const fileName = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_') + '_FS_' + model.years.current + '_' + lang + '.xlsx';
+    if (!downloadXlsx(wb, fileName)) {
+      alert('The draft workbook could not be downloaded.');
       return;
     }
-    
-    const coName = companyName || 'Company Name';
-    const coReg = companyRegNo || '____________';
-    const stdName = config?.fullStandard || 'Malaysian Private Entities Reporting Standard';
-    const isEN = lang === 'EN';
-    
-    const fmtNum = (n) => {
-      if (n === undefined || n === null) return '-';
-      if (n === 0) return 0; // BUG-02 FIX: zero is a valid balance, not missing data
-      return Number(n);
-    };
-    
-    // Create workbook
-    const wb = XLSX.utils.book_new();
-    
-    // Helper to create a sheet with data
-    const createSheet = (data, name) => {
-      const ws = XLSX.utils.aoa_to_sheet(data);
-      
-      // Set column widths
-      ws['!cols'] = [
-        { wch: 45 }, // Description column
-        { wch: 15 }, // Current year
-        { wch: 15 }, // Prior year
-      ];
-      
-      XLSX.utils.book_append_sheet(wb, ws, name);
-      return ws;
-    };
-    
-    // ============================================
-    // SHEET 1: STATEMENT OF FINANCIAL POSITION
-    // ============================================
-    const bsData = [
-      [coName.toUpperCase()],
-      [isEN ? 'STATEMENT OF FINANCIAL POSITION' : 'PENYATA KEDUDUKAN KEWANGAN'],
-      [(isEN ? 'AS AT ' : 'PADA ') + fyeDisplay.toUpperCase()],
-      [],
-      ['', currentYear, priorFSYear],
-      ['', 'RM', 'RM'],
-      [],
-      [isEN ? 'ASSETS' : 'ASET'],
-      [isEN ? 'Non-Current Assets' : 'Aset Bukan Semasa'],
-      [(isEN ? '  Property, plant and equipment' : '  Hartanah, loji dan peralatan'), fmtNum(res.bs.ppe), fmtNum(res.bs.py_ppe)],
-      ['', fmtNum(res.bs.totNCA), fmtNum(res.bs.py_totNCA)],
-      [],
-      [isEN ? 'Current Assets' : 'Aset Semasa'],
-      [(isEN ? '  Inventories' : '  Inventori'), fmtNum(res.bs.inv), fmtNum(res.bs.py_inv)],
-      [(isEN ? '  Trade receivables' : '  Penghutang perdagangan'), fmtNum(res.bs.tr), fmtNum(res.bs.py_tr)],
-      [(isEN ? '  Other receivables' : '  Penghutang lain'), fmtNum(res.bs.or), fmtNum(res.bs.py_or)],
-      [(isEN ? '  Cash and bank balances' : '  Tunai dan baki bank'), fmtNum(res.bs.cash), fmtNum(res.bs.py_cash)],
-      ['', fmtNum(res.bs.totCA), fmtNum(res.bs.py_totCA)],
-      [],
-      [isEN ? 'TOTAL ASSETS' : 'JUMLAH ASET', fmtNum(res.bs.totA), fmtNum(res.bs.py_totA)],
-      [],
-      [],
-      [isEN ? 'EQUITY AND LIABILITIES' : 'EKUITI DAN LIABILITI'],
-      [isEN ? 'Equity' : 'Ekuiti'],
-      [(isEN ? '  Share capital / Capital' : '  Modal saham / Modal'), fmtNum(res.bs.cap), fmtNum(res.bs.py_cap)],
-      [(isEN ? '  Retained earnings' : '  Pendapatan tertahan'), fmtNum(res.bs.ret + res.bs.cyp), fmtNum(res.bs.py_ret)],
-      [isEN ? 'Total Equity' : 'Jumlah Ekuiti', fmtNum(res.bs.totE), fmtNum(res.bs.py_totE)],
-      [],
-      [isEN ? 'Non-Current Liabilities' : 'Liabiliti Bukan Semasa'],
-      [(isEN ? '  Borrowings' : '  Pinjaman'), fmtNum(res.bs.ltBorr), fmtNum(res.bs.py_ltBorr)],
-      ['', fmtNum(res.bs.totNCL), fmtNum(res.bs.py_totNCL)],
-      [],
-      [isEN ? 'Current Liabilities' : 'Liabiliti Semasa'],
-      [(isEN ? '  Trade payables' : '  Pemiutang perdagangan'), fmtNum(res.bs.tp), fmtNum(res.bs.py_tp)],
-      [(isEN ? '  Other payables' : '  Pemiutang lain'), fmtNum(res.bs.op), fmtNum(res.bs.py_op)],
-      [(isEN ? '  Short-term borrowings' : '  Pinjaman jangka pendek'), fmtNum(res.bs.stBorr), fmtNum(res.bs.py_stBorr)],
-      [(isEN ? '  Tax payable' : '  Cukai kena bayar'), fmtNum(res.bs.taxPay), fmtNum(res.bs.py_taxPay)],
-      ['', fmtNum(res.bs.totCL), fmtNum(res.bs.py_totCL)],
-      [],
-      [isEN ? 'Total Liabilities' : 'Jumlah Liabiliti', fmtNum(res.bs.totL), fmtNum(res.bs.py_totL)],
-      [],
-      [isEN ? 'TOTAL EQUITY AND LIABILITIES' : 'JUMLAH EKUITI DAN LIABILITI', fmtNum(res.bs.totE + res.bs.totL), fmtNum((res.bs.py_totE || 0) + (res.bs.py_totL || 0))],
-      [],
-      [isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'],
-    ];
-    createSheet(bsData, isEN ? 'Balance Sheet' : 'Kunci Kira-kira');
-    
-    // ============================================
-    // SHEET 2: STATEMENT OF PROFIT OR LOSS
-    // ============================================
-    const isData = [
-      [coName.toUpperCase()],
-      [isEN ? 'STATEMENT OF PROFIT OR LOSS AND OTHER COMPREHENSIVE INCOME' : 'PENYATA UNTUNG RUGI DAN PENDAPATAN KOMPREHENSIF LAIN'],
-      [(isEN ? 'FOR THE FINANCIAL YEAR ENDED ' : 'BAGI TAHUN KEWANGAN BERAKHIR ') + fyeDisplay.toUpperCase()],
-      [],
-      ['', currentYear, priorFSYear],
-      ['', 'RM', 'RM'],
-      [],
-      [isEN ? 'Revenue' : 'Hasil', fmtNum(res.is.rev), fmtNum(res.is.py_rev)],
-      [isEN ? 'Cost of sales' : 'Kos jualan', fmtNum(-Math.abs(res.is.cos)), fmtNum(-Math.abs(res.is.py_cos))],
-      [isEN ? 'Gross profit' : 'Untung kasar', fmtNum(res.is.gp), fmtNum(res.is.py_gp)],
-      [],
-      [isEN ? 'Other income' : 'Pendapatan lain', fmtNum(res.is.oi), fmtNum(res.is.py_oi)],
-      [isEN ? 'Administrative expenses' : 'Perbelanjaan pentadbiran', fmtNum(-Math.abs(res.is.adm)), fmtNum(-Math.abs(res.is.py_adm))],
-      [isEN ? 'Operating profit' : 'Untung operasi', fmtNum(res.is.op), fmtNum(res.is.py_op)],
-      [],
-      [isEN ? 'Finance costs' : 'Kos kewangan', fmtNum(-Math.abs(res.is.fin)), fmtNum(-Math.abs(res.is.py_fin || 0))],
-      [isEN ? 'Profit before taxation' : 'Untung sebelum cukai', fmtNum(res.is.pbt), fmtNum(res.is.py_pbt)],
-      [],
-      [isEN ? 'Taxation' : 'Cukai', fmtNum(-Math.abs(res.is.tax)), fmtNum(-Math.abs(res.is.py_tax || 0))],
-      [isEN ? 'Profit for the year' : 'Untung bagi tahun', fmtNum(res.is.np), fmtNum(res.is.py_np)],
-      [],
-      [isEN ? 'Other comprehensive income' : 'Pendapatan komprehensif lain', '-', '-'],
-      [isEN ? 'Total comprehensive income for the year' : 'Jumlah pendapatan komprehensif bagi tahun', fmtNum(res.is.np), fmtNum(res.is.py_np)],
-      [],
-      [isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'],
-    ];
-    createSheet(isData, isEN ? 'Income Statement' : 'Penyata Pendapatan');
-    
-    // ============================================
-    // SHEET 3: STATEMENT OF CHANGES IN EQUITY
-    // ============================================
-    const soceData = [
-      [coName.toUpperCase()],
-      [isEN ? 'STATEMENT OF CHANGES IN EQUITY' : 'PENYATA PERUBAHAN EKUITI'],
-      [(isEN ? 'FOR THE FINANCIAL YEAR ENDED ' : 'BAGI TAHUN KEWANGAN BERAKHIR ') + fyeDisplay.toUpperCase()],
-      [],
-      ['', isEN ? 'Share Capital' : 'Modal Saham', isEN ? 'Retained Earnings' : 'Pendapatan Tertahan', isEN ? 'Total' : 'Jumlah'],
-      ['', 'RM', 'RM', 'RM'],
-      [],
-      [(isEN ? 'Balance at 1 January ' : 'Baki pada 1 Januari ') + priorFSYear, fmtNum(res.bs.py_cap), fmtNum((res.bs.py_ret || 0) - (res.is.py_np || 0)), fmtNum((res.bs.py_totE || 0) - (res.is.py_np || 0))],
-      [(isEN ? '  Profit for the year' : '  Untung bagi tahun'), '-', fmtNum(res.is.py_np), fmtNum(res.is.py_np)],
-      [(isEN ? 'Balance at 31 December ' : 'Baki pada 31 Disember ') + priorFSYear, fmtNum(res.bs.py_cap), fmtNum(res.bs.py_ret), fmtNum(res.bs.py_totE)],
-      [],
-      [(isEN ? 'Balance at 1 January ' : 'Baki pada 1 Januari ') + currentYear, fmtNum(res.bs.py_cap), fmtNum(res.bs.py_ret + (res.bs.py_cyp || 0)), fmtNum(res.bs.py_totE)],
-      [(isEN ? '  Profit for the year' : '  Untung bagi tahun'), '-', fmtNum(res.is.np), fmtNum(res.is.np)],
-      [(isEN ? 'Balance at 31 December ' : 'Baki pada 31 Disember ') + currentYear, fmtNum(res.bs.cap), fmtNum(res.bs.ret + res.bs.cyp), fmtNum(res.bs.totE)],
-      [],
-      [isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'],
-    ];
-    const soceWs = XLSX.utils.aoa_to_sheet(soceData);
-    soceWs['!cols'] = [{ wch: 35 }, { wch: 18 }, { wch: 18 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, soceWs, isEN ? 'Changes in Equity' : 'Perubahan Ekuiti');
-    
-    // ============================================
-    // SHEET 4: STATEMENT OF CASH FLOWS
-    // ============================================
-    const cfData = [
-      [coName.toUpperCase()],
-      [isEN ? 'STATEMENT OF CASH FLOWS' : 'PENYATA ALIRAN TUNAI'],
-      [(isEN ? 'FOR THE FINANCIAL YEAR ENDED ' : 'BAGI TAHUN KEWANGAN BERAKHIR ') + fyeDisplay.toUpperCase()],
-      [],
-      ['', currentYear, priorFSYear],
-      ['', 'RM', 'RM'],
-      [],
-      [isEN ? 'CASH FLOWS FROM OPERATING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI OPERASI'],
-      [(isEN ? '  Profit before taxation' : '  Untung sebelum cukai'), fmtNum(res.cf.pbt), fmtNum(res.is.py_pbt || 0)],
-      [(isEN ? '  Adjustments for:' : '  Pelarasan untuk:')],
-      [(isEN ? '    Depreciation' : '    Susut nilai'), fmtNum(res.cf.adjustments.depreciation), '-'],
-      [(isEN ? '    Interest expense' : '    Perbelanjaan faedah'), fmtNum(res.cf.adjustments.interestExpense), '-'],
-      [(isEN ? '    Interest income' : '    Pendapatan faedah'), fmtNum(-res.cf.adjustments.interestIncome), '-'],
-      [(isEN ? '  Operating profit before working capital changes' : '  Untung operasi sebelum perubahan modal kerja'), fmtNum(res.cf.pbt + res.cf.totalAdjustments), '-'],
-      [(isEN ? '  Changes in inventories' : '  Perubahan dalam inventori'), fmtNum(-res.cf.workingCapitalChanges.inventory), '-'],
-      [(isEN ? '  Changes in receivables' : '  Perubahan dalam penghutang'), fmtNum(-(res.cf.workingCapitalChanges.tradeReceivables + res.cf.workingCapitalChanges.otherReceivables)), '-'],
-      [(isEN ? '  Changes in payables' : '  Perubahan dalam pemiutang'), fmtNum(res.cf.workingCapitalChanges.tradePayables + res.cf.workingCapitalChanges.otherPayables), '-'],
-      [(isEN ? '  Cash generated from operations' : '  Tunai dijana daripada operasi'), fmtNum(res.cf.cashFromOperations), '-'],
-      [(isEN ? '  Tax paid' : '  Cukai dibayar'), fmtNum(-Math.abs(res.cf.taxPaid)), '-'],
-      [(isEN ? '  Interest paid' : '  Faedah dibayar'), fmtNum(-Math.abs(res.cf.interestPaid)), '-'],
-      [isEN ? 'Net cash from operating activities' : 'Tunai bersih daripada aktiviti operasi', fmtNum(res.cf.netOperating), '-'],
-      [],
-      [isEN ? 'CASH FLOWS FROM INVESTING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI PELABURAN'],
-      [(isEN ? '  Purchase of PPE' : '  Pembelian PPE'), fmtNum(-Math.abs(res.cf.ppePurchases)), '-'],
-      [(isEN ? '  Interest received' : '  Faedah diterima'), fmtNum(res.cf.interestReceived), '-'],
-      [isEN ? 'Net cash from investing activities' : 'Tunai bersih daripada aktiviti pelaburan', fmtNum(res.cf.netInvesting), '-'],
-      [],
-      [isEN ? 'CASH FLOWS FROM FINANCING ACTIVITIES' : 'ALIRAN TUNAI DARIPADA AKTIVITI PEMBIAYAAN'],
-      [(isEN ? '  Loan proceeds' : '  Penerimaan pinjaman'), fmtNum(res.cf.loanProceeds), '-'],
-      [(isEN ? '  Loan repayments' : '  Bayaran balik pinjaman'), fmtNum(-Math.abs(res.cf.loanRepayments)), '-'],
-      [(isEN ? '  Capital injection' : '  Suntikan modal'), fmtNum(res.cf.capitalInjection), '-'],
-      [(isEN ? '  Dividends/Drawings' : '  Dividen/Pengeluaran'), fmtNum(-Math.abs(res.cf.dividendsPaid + res.cf.drawingsWithdrawals)), '-'],
-      [isEN ? 'Net cash from financing activities' : 'Tunai bersih daripada aktiviti pembiayaan', fmtNum(res.cf.netFinancing), '-'],
-      [],
-      [isEN ? 'NET CHANGE IN CASH' : 'PERUBAHAN BERSIH DALAM TUNAI', fmtNum(res.cf.netChangeInCash), '-'],
-      [(isEN ? 'Cash at beginning of year' : 'Tunai pada awal tahun'), fmtNum(res.cf.openingCash), fmtNum(res.bs.py_cash || 0)],
-      [isEN ? 'CASH AT END OF YEAR' : 'TUNAI PADA AKHIR TAHUN', fmtNum(res.cf.closingCash), fmtNum(res.cf.openingCash)],
-      [],
-      [isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.'],
-    ];
-    createSheet(cfData, isEN ? 'Cash Flow' : 'Aliran Tunai');
-    
-    // ============================================
-    // SHEET 5: NOTES TO FINANCIAL STATEMENTS
-    // ============================================
-    const notesData = [
-      [coName.toUpperCase()],
-      [isEN ? 'NOTES TO THE FINANCIAL STATEMENTS' : 'NOTA-NOTA KEPADA PENYATA KEWANGAN'],
-      [(isEN ? 'FOR THE FINANCIAL YEAR ENDED ' : 'BAGI TAHUN KEWANGAN BERAKHIR ') + fyeDisplay.toUpperCase()],
-      [],
-      [isEN ? '1. GENERAL INFORMATION' : '1. MAKLUMAT AM'],
-      [isEN ? 'Registration and domicile: to be verified by the preparer.' : 'Pendaftaran dan domisil: untuk disahkan oleh penyedia.'],
-      [(isEN ? 'Principal activities: To be confirmed by the preparer.' : 'Aktiviti utama: Untuk disahkan oleh penyedia.')],
-      [],
-      [isEN ? '2. BASIS OF PREPARATION' : '2. ASAS PENYEDIAAN'],
-      [draftReportLabel(isEN)],
-      [(isEN ? 'Selected reporting framework (compliance not verified): ' : 'Rangka kerja pelaporan dipilih (pematuhan belum disahkan): ') + stdName],
-      [],
-      [isEN ? '3. SIGNIFICANT ACCOUNTING POLICIES' : '3. DASAR PERAKAUNAN PENTING'],
-      [isEN ? '(a) Property, plant and equipment' : '(a) Hartanah, loji dan peralatan'],
-      [(isEN ? '    Depreciation rates:' : '    Kadar susut nilai:')],
-      [(isEN ? '    - Buildings: 2%' : '    - Bangunan: 2%')],
-      [(isEN ? '    - Motor vehicles: 20%' : '    - Kenderaan bermotor: 20%')],
-      [(isEN ? '    - Office equipment: 10%' : '    - Peralatan pejabat: 10%')],
-      [(isEN ? '    - Computer equipment: 33.33%' : '    - Peralatan komputer: 33.33%')],
-      [(isEN ? '    - Furniture & fittings: 10%' : '    - Perabot & kelengkapan: 10%')],
-      [],
-      [isEN ? '(b) Inventories' : '(b) Inventori'],
-      [(isEN ? '    Stated at lower of cost and net realisable value using FIFO method.' : '    Dinyatakan pada kos atau nilai boleh realis bersih yang lebih rendah menggunakan kaedah FIFO.')],
-      [],
-      [isEN ? '4. PROPERTY, PLANT AND EQUIPMENT' : '4. HARTANAH, LOJI DAN PERALATAN'],
-      ['', isEN ? 'Cost' : 'Kos', isEN ? 'Acc. Dep.' : 'Susut Nilai Terkumpul', isEN ? 'NBV' : 'NBV'],
-      ['', 'RM', 'RM', 'RM'],
-      [isEN ? 'Total' : 'Jumlah', fmtNum(res.bs.ppe + (subledgerTotals?.ppe?.accDepCF || 0)), fmtNum(subledgerTotals?.ppe?.accDepCF || 0), fmtNum(res.bs.ppe)],
-      [],
-      [isEN ? '5. TRADE AND OTHER RECEIVABLES' : '5. PENGHUTANG PERDAGANGAN DAN LAIN-LAIN'],
-      [(isEN ? 'Trade receivables' : 'Penghutang perdagangan'), fmtNum(res.bs.tr)],
-      [(isEN ? 'Other receivables' : 'Penghutang lain'), fmtNum(res.bs.or)],
-      ['Total', fmtNum(res.bs.tr + res.bs.or)],
-      [],
-      [isEN ? '6. CASH AND BANK BALANCES' : '6. TUNAI DAN BAKI BANK'],
-      [(isEN ? 'Cash and bank balances' : 'Tunai dan baki bank'), fmtNum(res.bs.cash)],
-      [],
-      [isEN ? '7. SHARE CAPITAL / CAPITAL' : '7. MODAL SAHAM / MODAL'],
-      [(isEN ? 'Issued and fully paid' : 'Diterbitkan dan berbayar penuh'), fmtNum(res.bs.cap)],
-      [],
-      [isEN ? '8. TRADE AND OTHER PAYABLES' : '8. PEMIUTANG PERDAGANGAN DAN LAIN-LAIN'],
-      [(isEN ? 'Trade payables' : 'Pemiutang perdagangan'), fmtNum(res.bs.tp)],
-      [(isEN ? 'Other payables' : 'Pemiutang lain'), fmtNum(res.bs.op)],
-      ['Total', fmtNum(res.bs.tp + res.bs.op)],
-      [],
-      [isEN ? '9. REVENUE' : '9. HASIL'],
-      [(isEN ? 'Sale of goods and services' : 'Jualan barangan dan perkhidmatan'), fmtNum(res.is.rev)],
-      [],
-      [isEN ? '10. TAXATION' : '10. CUKAI'],
-      [(isEN ? 'Current tax expense' : 'Perbelanjaan cukai semasa'), fmtNum(res.is.tax)],
-    ];
-    const notesWs = XLSX.utils.aoa_to_sheet(notesData);
-    notesWs['!cols'] = [{ wch: 50 }, { wch: 15 }, { wch: 15 }, { wch: 15 }];
-    XLSX.utils.book_append_sheet(wb, notesWs, isEN ? 'Notes' : 'Nota');
-    
-    // Download the workbook
-    const fileName = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_') + '_FS_' + currentYear + '_' + lang + '.xlsx';
-    downloadXlsx(wb, fileName);
     setShowExportModal(false);
-    setLogs(prev => [...prev, { t: 'ok', m: `✓ Excel file ${fileName} downloaded` }]);
+    setLogs(prev => [...prev, { t: 'ok', m: `✓ Draft Excel file ${fileName} downloaded` }]);
   };
-  
 
   // Generate PDF - opens in new window for printing
   const generatePDF = (lang) => {
@@ -8551,12 +4994,14 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
     setLogs(prev => [...prev, { t: 'ok', m: '✓ PDF preview ready. Click "Print to PDF" or use Ctrl+P.' }]);
   };
   
-  // Export as HTML
+  // Download the same HTML used by the draft PDF preview.
   const exportFullFS = (lang) => {
-    // Use new model-based Full FS system
-    downloadFullFS('html', lang);
+    const html = generateFullFS(lang);
+    if (!html) return;
+    const filename = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_') + '_FS_' + currentYear + '_' + lang + '.html';
+    downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), filename);
     setShowExportModal(false);
-    setLogs(prev => [...prev, { t: 'ok', m: `✓ Full FS (HTML) downloaded - ${lang}` }]);
+    setLogs(prev => [...prev, { t: 'ok', m: `✓ Draft FS HTML downloaded (${lang})` }]);
   };
 
   const exp = () => {
@@ -8922,71 +5367,34 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
     exportCashBankLedger('csv');
   };
 
-  // Export Trial Balance with GL Codes
+  // One account resolver powers both the ledger view and the export. Keep bank accounts and ledger keys distinct.
   const exportTrialBalance = (format = 'xlsx') => {
-    if (!res) {
-      setLogs(prev => [...prev, { t: 'error', m: '✗ Generate FS first before exporting Trial Balance' }]);
+    if (!reportsCurrent) {
+      alert('Regenerate the statements before exporting the closing trial balance.');
       return;
     }
-    
-    const headers = ['GL Code', 'Account Name', 'Debit (RM)', 'Credit (RM)'];
-    const data = res.tb.map(r => {
-      // Find GL code from FS_STRUCTURE or COA
-      let glCode = '9999';
-      const accUpper = r.acc.toUpperCase();
-      
-      // Search in all FS_STRUCTURE sections
-      for (const section of Object.values(FS_STRUCTURE.income)) {
-        const found = section.find(item => item.id === accUpper);
-        if (found?.glCode) { glCode = found.glCode; break; }
-      }
-      for (const section of Object.values(FS_STRUCTURE.balance)) {
-        const found = section.find(item => item.id === accUpper);
-        if (found?.glCode) { glCode = found.glCode; break; }
-      }
-      const foundOther = FS_STRUCTURE.other.find(item => item.id === accUpper);
-      if (foundOther?.glCode) glCode = foundOther.glCode;
-      
-      // Check if it's a bank account
-      if (r.acc.startsWith('bank_') || r.acc === 'bank') glCode = '1900';
-      
-      return [
-        glCode,
-        CHART_OF_ACCOUNTS[glCode]?.name || r.acc,
-        r.dr > 0 ? r.dr : '',
-        r.cr > 0 ? r.cr : ''
-      ];
-    });
-    
-    // Calculate totals
-    const totalDr = res.tb.reduce((sum, r) => sum + (r.dr || 0), 0);
-    const totalCr = res.tb.reduce((sum, r) => sum + (r.cr || 0), 0);
-    data.push(['', 'TOTAL', totalDr, totalCr]);
-    
+    const headers = ['GL Code', 'Account Name', 'Ledger Key', 'Opening Debit (RM)', 'Opening Credit (RM)', 'Movement Debit (RM)', 'Movement Credit (RM)', 'Closing Debit (RM)', 'Closing Credit (RM)'];
+    const data = closingTrialBalance(res.tb, chartCodeFor, accountLabel);
     exportData(data, headers, `Trial_Balance_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Trial Balance', format);
   };
 
-  // Export Chart of Accounts
   const exportChartOfAccounts = (format = 'xlsx') => {
-    const headers = ['GL Code', 'Account Name', 'Type', 'FS Line Item', 'Group'];
-    const data = Object.entries(CHART_OF_ACCOUNTS)
-      .filter(([code, acc]) => !acc.subAccount)
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([code, acc]) => [
-        code,
-        acc.name,
-        acc.type,
-        acc.fsId || '-',
-        acc.group || '-'
-      ]);
-    
+    const headers = ['GL Code', 'Account Name', 'Type', 'FS Line Item', 'Group', 'Ledger Mapping'];
+    const shared = Object.fromEntries(Object.keys(ruleGLCodes).map(key => [key,chartCodeFor(key)]));
+    for (const key of ['fixed_asset','accumulated_depreciation','tax_expense','bank','cash_on_hand','tax_payable','reserves','transfer_suspense','suspense']) shared[key] = chartCodeFor(key);
+    const data = Object.entries(CHART_OF_ACCOUNTS).sort((a,b)=>a[0].localeCompare(b[0])).map(([code, acc]) => [
+      code, chartLabelMap(chartLabels)[code] || acc.name, acc.type, acc.fsId || '-', acc.group || '-',
+      code === '1920' ? 'Named bank accounts use individual ledger keys' :
+        Object.keys(shared).filter(key=>shared[key]===code).join(', ') || 'Reference category'
+    ]);
     exportData(data, headers, `Chart_of_Accounts_${companyName.replace(/\s+/g, '_')}`, 'COA', format);
   };
 
   // Save entire session to file
   const saveSession = () => {
     const sessionData = {
-      version: '2.1', // Financial-control migration
+      version: SESSION_VERSION,
+      workspaceId,
       savedAt: new Date().toISOString(),
       // Company info
       companyName,
@@ -8996,6 +5404,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
       financialYearEnd,
       currentYear,
       priorFSYear,
+      priorCashFlow,
       // V10: New company workflow
       isNewCompany,
       incorporationDate,
@@ -9029,9 +5438,11 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
       // Capital Allowance Schedule
       caScheduleItems,
       // V9: CA Rates configuration
-      effectiveTaxYear,
+      effectiveTaxYear: currentYear,
       // Tax settings
       taxSettings,
+      chartLabels,
+      managementPlan,
       // Snapshots and adjustments
       fsSnapshots,
       adjustmentLog,
@@ -9055,160 +5466,132 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
     }
   };
 
-  // Load session from file
-  const loadSessionFile = useRef(null);
-  const loadSession = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const data = JSON.parse(event.target.result);
-        validateSessionCollections(data);
-        if (data.companyType && !Object.hasOwn(COMPANY_TYPES, data.companyType)) {
-          throw new Error('Unknown company type');
-        }
+  const normalizeSession = data => normalizeWorkspace(data, {
+    types: Object.keys(COMPANY_TYPES), defaultTax: makeDefaultTaxSettings(), defaultSme: EMPTY_SME_REVIEW,
+    defaultPriorIS: generateInitialPriorIS(), defaultPriorBS: generateInitialPriorBS(),
+  });
 
-        // Restore company info
-        if (data.companyName) setCompanyName(data.companyName);
-        if (data.companyRegNo) setCompanyRegNo(data.companyRegNo);
-        if (data.companyType) setCompanyType(data.companyType);
-        if (data.accountingStandard) setAccountingStandard(data.accountingStandard);
-        if (data.financialYearEnd) setFinancialYearEnd(data.financialYearEnd);
-        if (data.currentYear) setCurrentYear(data.currentYear);
-        if (data.priorFSYear) setPriorFSYear(data.priorFSYear);
-        
-        // V10: Restore new company workflow fields
-        if (data.isNewCompany !== undefined) setIsNewCompany(data.isNewCompany);
-        if (data.incorporationDate) setIncorporationDate(data.incorporationDate);
-        if (data.reportingPeriodStart) setReportingPeriodStart(data.reportingPeriodStart);
-        if (data.reportingPeriodEnd) setReportingPeriodEnd(data.reportingPeriodEnd);
-        
-        // V10: Restore SME qualification fields
-        if (data.paidUpCapital !== undefined) setPaidUpCapital(data.paidUpCapital);
-        if (data.grossBusinessIncome !== undefined) setGrossBusinessIncome(data.grossBusinessIncome);
-        setSmeReview(data.smeReview ? { ...EMPTY_SME_REVIEW, ...data.smeReview } : EMPTY_SME_REVIEW);
-        setEnterpriseTaxProfile(data.enterpriseTaxProfile === 'resident-sole' ? 'resident-sole' : 'unconfirmed');
-        
-        // Restore prior year data
-        if (data.priorISItems) setPriorISItems(data.priorISItems);
-        if (data.priorBSItems) setPriorBSItems(data.priorBSItems);
-        
-        // Restore banks and transactions
-        if (data.banks) setBanks(data.banks);
-        if (data.bankStatements) setBankStatements(data.bankStatements);
-        if (data.txs) setTxs(data.txs);
-        if (data.cashTxs) setCashTxs(data.cashTxs);
-        if (data.ob) setOb(data.ob);
-        
-        // Restore subledger data
-        if (data.ppeRegister) setPpeRegister(data.ppeRegister);
-        if (data.inventoryLedger) setInventoryLedger(data.inventoryLedger);
-        if (data.tradeReceivables) setTradeReceivables(data.tradeReceivables);
-        if (data.tradePayables) setTradePayables(data.tradePayables);
-        if (data.otherDebtors) setOtherDebtors(data.otherDebtors);
-        if (data.otherCreditors) setOtherCreditors(data.otherCreditors);
-        if (data.cashBankLedger) setCashBankLedger(data.cashBankLedger);
-        if (data.shortTermBorrowings) setShortTermBorrowings(data.shortTermBorrowings);
-        if (data.longTermBorrowings) setLongTermBorrowings(data.longTermBorrowings);
-        
-        // Restore Capital Allowance Schedule
-        if (data.caScheduleItems) setCaScheduleItems(data.caScheduleItems);
-        
-        // V9: Restore effective tax year
-        if (data.effectiveTaxYear) setEffectiveTaxYear(data.effectiveTaxYear);
-        
-        // Restore snapshots and adjustments (v1.2+)
-        if (data.fsSnapshots) setFsSnapshots(data.fsSnapshots);
-        if (data.adjustmentLog) setAdjustmentLog(data.adjustmentLog);
-        setManualJournals(Array.isArray(data.manualJournals) ? data.manualJournals.filter(row => row && typeof row === 'object' && !Array.isArray(row)) : []);
-        
-        // Restore tax settings (merge with defaults to handle old sessions)
-        // V10: Handle migration from 2-tier to 3-tier tax settings
-        if (data.taxSettings) {
-          setTaxSettings(prev => ({
-            ...prev,
-            ...data.taxSettings,
-            enterprise: {
-              brackets: data.version === '2.1' && Array.isArray(data.taxSettings.enterprise?.brackets) &&
-                data.taxSettings.enterprise.brackets.length === RESIDENT_RATE_TABLE.length &&
-                data.taxSettings.enterprise.brackets.every(b => b && typeof b === 'object')
-                  ? data.taxSettings.enterprise.brackets.map((b, i, all) => ({ ...b, limit: i === all.length - 1 ? null : b.limit }))
-                  : RESIDENT_RATE_TABLE,
-            },
-            // V10: Ensure 3-tier structure exists (migrate from old 2-tier)
-            sdnBhd: {
-              tier1Limit: data.taxSettings.sdnBhd?.tier1Limit || 150000,
-              tier1Rate: data.taxSettings.sdnBhd?.tier1Rate || 15,
-              tier2Limit: data.taxSettings.sdnBhd?.tier2Limit || 450000,
-              tier2Rate: data.taxSettings.sdnBhd?.tier2Rate || 17,
-              tier3Rate: data.taxSettings.sdnBhd?.tier3Rate ?? 24,
-            },
-            nonSmeRate: data.taxSettings.nonSmeRate || 24,
-            addBackExpenses: {
-              ...prev.addBackExpenses,
-              ...(data.taxSettings.addBackExpenses || {})
-            },
-            taxRebates: {
-              ...prev.taxRebates,
-              ...(data.taxSettings.taxRebates || {})
-            }
-          }));
-        }
-        
-        // Results have derived inputs, assumptions and prior app versions. Regenerate
-        // from validated inputs instead of rendering unverified saved report objects.
-        setRes(null);
-        setGeneratedFrom(null);
-        setShowExportModal(false);
-        setPreviewContent(null);
-        setLogs(prev => [...prev, { t: 'ok', m: `Session loaded: ${file.name}. Generate financial statements again to review the restored inputs.` }]);
-        if (data.txs?.length || data.cashTxs?.length || data.res) {
-          setTab('balances');
-        } else if (data.companyType) {
-          setTab('priorfs');
-        }
-      } catch (err) {
-        setLogs(prev => [...prev, { t: 'error', m: `Error loading session: ${err.message}` }]);
-        alert('Session not loaded. ' + err.message);
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = ''; // Reset file input
+  // Called only with a fully validated replacement. Never overlay the current
+  // entity, prior-year data, or partially specified tax settings.
+  const applyWorkspace = data => {
+    workspaceEpoch.current++;
+    didMigratePpeIdsRef.current = false;
+    setWorkspaceId(data.workspaceId);
+    setCompanyName(data.companyName);
+    setCompanyRegNo(data.companyRegNo);
+    setCompanyType(data.companyType);
+    setAccountingStandard(data.accountingStandard);
+    setFinancialYearEnd(data.financialYearEnd);
+    setCurrentYear(data.currentYear);
+    setPriorFSYear(data.priorFSYear);
+    setPriorCashFlow(data.priorCashFlow);
+    setIsNewCompany(data.isNewCompany);
+    setIncorporationDate(data.incorporationDate);
+    setReportingPeriodStart(data.reportingPeriodStart);
+    setReportingPeriodEnd(data.reportingPeriodEnd);
+    setPaidUpCapital(data.paidUpCapital);
+    setGrossBusinessIncome(data.grossBusinessIncome);
+    setSmeReview(data.smeReview);
+    setEnterpriseTaxProfile(data.enterpriseTaxProfile);
+    setTaxSettings(data.taxSettings);
+    setChartLabels(data.chartLabels);
+    setManagementPlan(data.managementPlan);
+    setPriorISItems(data.priorISItems);
+    setPriorBSItems(data.priorBSItems);
+    setBanks(data.banks);
+    setBankStatements(data.bankStatements);
+    setTxs(data.txs);
+    setCashTxs(data.cashTxs);
+    setOb(data.ob);
+    setPpeRegister(data.ppeRegister);
+    setInventoryLedger(data.inventoryLedger);
+    setTradeReceivables(data.tradeReceivables);
+    setTradePayables(data.tradePayables);
+    setOtherDebtors(data.otherDebtors);
+    setOtherCreditors(data.otherCreditors);
+    setCashBankLedger(data.cashBankLedger);
+    setShortTermBorrowings(data.shortTermBorrowings);
+    setLongTermBorrowings(data.longTermBorrowings);
+    setCaScheduleItems(data.caScheduleItems);
+    setFsSnapshots(data.fsSnapshots);
+    setAdjustmentLog(data.adjustmentLog);
+    setManualJournals(data.manualJournals);
+
+    setRes(null);
+    setGeneratedFrom(null);
+    setShowExportModal(false);
+    setPreviewContent(null);
+    setPreviewType(null);
+    setPriorFSApplied(false);
+    setPriorDepreciation('');
+    setPriorFSMode('manual');
+    setPriorFSFile(null);
+    setPriorFSRawData([]);
+    setPriorFSMapping({});
+    setPriorFSPastedText('');
+    setSuggestedObFromBank({});
+    setNewOb({ acc: '', amt: '' });
+    setNewBank({ name: '', accNo: '' });
+    setSelectedBank('');
+    setSelectedMonth('Jan');
+    setPdfText('');
+    setClassifyFilter('ALL');
+    setClassifySearch('');
+    setSelectedTxIndices(new Set());
+    setBulkClassification('');
+    setShowSnapshotModal(false);
+    setSnapshotForm({ periodType: 'Monthly', periodLabel: '', note: '', createdBy: 'Accountant' });
+    setAdjustmentForm({ periodLabel: '', type: 'Correction', amount: '', description: '' });
+    setJournalForm({ date: '', ref: '', desc: '', amount: '', debit: '', credit: '' });
+    setCvForm({
+      date: new Date().toISOString().split('T')[0], description: '',
+      reference: `CV-${String(data.cashTxs.length + 1).padStart(3, '0')}`, amount: '', type: 'out', classification: '', transferBankId: '',
+    });
+    if (fileRef.current) fileRef.current.value = '';
+    setLogs([]);
   };
 
-  const clearAll = () => { 
-    setGeneratedFrom(null);
-    setTxs([]); setCashTxs([]); setBanks([]); setBankStatements({}); setLogs([]); setRes(null); setOb({}); 
-    setPriorFSApplied(false); // Reset prior FS applied flag
-    // Reset Prior FS Items to defaults using generators (maintains consistency with FS_STRUCTURE)
-    setPriorISItems(generateInitialPriorIS());
-    setPriorBSItems(generateInitialPriorBS());
-    setCompanyType('');
-    setCompanyName('');
-    setCompanyRegNo('');
-    setAccountingStandard('');
-    setPaidUpCapital('');
-    setGrossBusinessIncome('');
-    setSmeReview(EMPTY_SME_REVIEW);
-    setEnterpriseTaxProfile('unconfirmed');
-    setCaScheduleItems([]);
-    setTaxSettings(makeDefaultTaxSettings());
-    // Reset all subledgers
-    setPpeRegister([]);
-    setInventoryLedger([]);
-    setTradeReceivables([]);
-    setTradePayables([]);
-    setOtherDebtors([]);
-    setOtherCreditors([]);
-    setCashBankLedger([]);
-    setShortTermBorrowings([]);
-    setLongTermBorrowings([]);
-    // Reset snapshots and adjustments
-    setFsSnapshots([]);
-    setAdjustmentLog([]);
-    setManualJournals([]);
+  const hasOpenWorkspace = () => Boolean(companyName || companyRegNo || txs.length || cashTxs.length ||
+    banks.length || ppeRegister.length || manualJournals.length || Object.keys(ob).length);
+  const loadSessionFile = useRef(null);
+  const loadSession = async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file || busy || sessionLoadLock.current) return;
+    sessionLoadLock.current = true;
+    setBusy(true);
+    try {
+      // Validate everything before applying any client mutations.
+      const data = normalizeSession(JSON.parse(await file.text()));
+      if (hasOpenWorkspace() && !confirm('Open this file and replace the current workspace? Unsaved changes will be lost.')) return;
+      applyWorkspace(data);
+      setLogs([{
+        t: 'ok', m: `Session loaded: ${file.name}. Generate financial statements again to review the restored inputs.`,
+      }, ...(data.excludedSnapshots ? [{
+        t: 'warn', m: `${data.excludedSnapshots} snapshot(s) could not be matched to this client and fiscal period. They were not loaded; review the original file separately.`,
+      }] : [])]);
+      if (data.excludedSnapshots) alert(`${data.excludedSnapshots} saved snapshot(s) did not match this client and fiscal period. The original file is unchanged.`);
+      setTab(data.txs.length || data.cashTxs.length || data.hadSavedResult ? 'balances' : data.companyType ? 'priorfs' : 'setup');
+    } catch (err) {
+      setLogs(prev => [...prev, { t: 'error', m: `Error loading session: ${err.message}` }]);
+      alert('Session not loaded. ' + err.message);
+    } finally {
+      sessionLoadLock.current = false;
+      setBusy(false);
+    }
+  };
+
+  const openSampleWorkspace = () => {
+    if (busy || sessionLoadLock.current) return;
+    if (hasOpenWorkspace() && !confirm('Open the sample as a separate workspace? Unsaved changes will be lost.')) return;
+    applyWorkspace(normalizeSession({}));
+    loadSample();
+  };
+
+  const clearAll = () => {
+    if (busy || sessionLoadLock.current) return;
+    if (!confirm('Clear this open workspace? Save a session file first if you need to keep the current work.')) return;
+    applyWorkspace(normalizeSession({}));
     setTab('setup');
   };
 
@@ -9756,20 +6139,20 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
             )}
             {/* Load Session */}
             <button 
-              onClick={() => loadSessionFile.current?.click()} 
+              onClick={() => loadSessionFile.current?.click()} disabled={busy}
               style={{ padding: '6px 12px', background: 'rgba(139,92,246,0.15)', border: '1px solid rgba(139,92,246,0.3)', borderRadius: 6, color: '#c4b5fd', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}
               title="Load a previously saved session"
             >📂 Load</button>
             {/* Save Session */}
             {(companyName || txs.length > 0) && (
               <button 
-                onClick={saveSession} 
+                onClick={saveSession} disabled={busy}
                 style={{ padding: '6px 12px', background: 'rgba(59,130,246,0.15)', border: '1px solid rgba(59,130,246,0.3)', borderRadius: 6, color: '#93c5fd', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}
                 title="Save current session to file"
               >💾 Save</button>
             )}
-            <button onClick={loadSample} style={{ padding: '6px 12px', background: 'rgba(99,102,241,0.15)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 6, color: '#a5b4fc', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Sample</button>
-            {txs.length > 0 && <button onClick={clearAll} style={{ padding: '6px 12px', background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: 6, color: '#fca5a5', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Clear</button>}
+            <button onClick={openSampleWorkspace} disabled={busy} style={{ padding: '6px 12px', background: 'rgba(99,102,241,0.15)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 6, color: '#a5b4fc', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Sample</button>
+            {(companyName || txs.length > 0 || cashTxs.length > 0) && <button onClick={clearAll} disabled={busy} style={{ padding: '6px 12px', background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: 6, color: '#fca5a5', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Clear</button>}
             {res && <button onClick={exp} style={{ padding: '6px 12px', background: 'linear-gradient(135deg, #10b981, #059669)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Export</button>}
           </div>
         </div>
@@ -9823,6 +6206,9 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                           // Reset prior FS fields for new company
                           setPriorFSApplied(false);
                           setOb({});
+                        } else {
+                          setReportingPeriodStart('');
+                          setReportingPeriodEnd('');
                         }
                       }}
                       style={{ width: 18, height: 18, cursor: 'pointer' }}
@@ -10394,6 +6780,38 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
               </div>
             </div>
             
+            <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid #4b5563', borderRadius: 10 }}>
+              <legend>Optional prior cash-flow comparative</legend>
+              <p style={{ fontSize: 12 }}>Use the totals in the sourced prior cash-flow statement. Enter outflows as negative amounts. An unconfirmed comparative is not exported.</p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
+                {[
+                  ['openingCash', 'Prior opening cash (RM)'],
+                  ['netOperating', 'Prior operating cash flow (RM)'],
+                  ['netInvesting', 'Prior investing cash flow (RM)'],
+                  ['netFinancing', 'Prior financing cash flow (RM)'],
+                  ['closingCash', 'Prior closing cash (RM)'],
+                ].map(([key, label]) => <label key={key} style={{ fontSize: 12 }}>{label}
+                  <input type="number" step="0.01" style={{ ...inputStyle, display: 'block', width: '100%' }}
+                    value={priorCashFlow[key]} onChange={e => { const value = e.target.value; setPriorCashFlow(prev => ({ ...prev, [key]: value, confirmed: false })); }} />
+                </label>)}
+                <label style={{ fontSize: 12 }}>Prior cash-flow source reference
+                  <input type="text" maxLength={200} style={{ ...inputStyle, display: 'block', width: '100%' }}
+                    value={priorCashFlow.sourceRef} onChange={e => { const sourceRef = e.target.value; setPriorCashFlow(prev => ({ ...prev, sourceRef, confirmed: false })); }} />
+                </label>
+              </div>
+              <label style={{ display: 'block', marginTop: 10, fontSize: 12 }}>
+                <input type="checkbox" checked={priorCashFlow.confirmed}
+                  onChange={e => { const confirmed = e.target.checked; setPriorCashFlow(prev => ({ ...prev, confirmed, priorYear: priorFSYear })); }} />
+                Confirm these totals against the sourced prior cash-flow statement
+              </label>
+              {priorCashFlow.confirmed && (() => {
+                const evidence = priorBSItems.filter(row => row.id === 'CASH_BANK');
+                const priorCash = priorFinancialEvidence(evidence) ? priorCalc.bank : null;
+                const check = verifyPriorCashFlow(priorCashFlow, priorFSYear, priorCash);
+                return <p role="status" style={{ fontSize: 12 }}>{check.status === 'verified' ? 'Prior cash-flow totals reconcile to prior balance sheet cash.' : check.reason}</p>;
+              })()}
+            </fieldset>
+
             {/* Mode Toggle & Upload */}
             <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', marginBottom: 16, padding: 16 }}>
               <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 12 }}>
@@ -10801,10 +7219,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
           }}>
             {!priorFSApplied ? (
               <button 
-                onClick={() => {
-                  applyPriorFS();
-                  setPriorFSApplied(true);
-                }} 
+                onClick={applyPriorFS}
                 disabled={priorCalc.totA === 0 && priorCalc.totLE === 0} 
                 style={{ 
                   width: '100%', 
@@ -11065,7 +7480,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                   <span>Date</span><span>Bank</span><span>Description</span><span>Ref</span><span style={{ textAlign: 'right' }}>Amount</span><span>Month</span><span>Class</span><span></span>
                 </div>
                 {txs.map((tx, i) => {
-                  const cls = FSEngine.classify(tx.description);
+                  const cls = FSEngine.classify(tx.description, tx.amount);
                   return (
                     <div key={i} style={{ display: 'grid', gridTemplateColumns: '70px 60px 1fr 60px 80px 50px 50px 20px', gap: 4, padding: '4px 8px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 10 }}>
                       <input type="date" value={tx.date} onChange={e => updateTx(i, 'date', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 9 }} />
@@ -11100,7 +7515,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
               {(() => {
                 const summary = {};
                 txs.forEach(tx => {
-                  const cls = tx.classification || FSEngine.classify(tx.description).code;
+                  const cls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
                   if (!summary[cls]) summary[cls] = { count: 0, total: 0 };
                   summary[cls].count++;
                   summary[cls].total += tx.amount;
@@ -11250,7 +7665,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     >✕ Clear</button>
                   )}
                   <span style={{ fontSize: 10, color: '#fbbf24', background: 'rgba(251,191,36,0.1)', padding: '4px 8px', borderRadius: 4 }}>
-                    ⚠ {txs.filter(tx => (tx.classification || FSEngine.classify(tx.description).code) === 'SUSPENSE').length} unclassified
+                    ⚠ {txs.filter(tx => (tx.classification || FSEngine.classify(tx.description, tx.amount).code) === 'SUSPENSE').length} unclassified
                   </span>
                 </div>
               </div>
@@ -11262,7 +7677,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     type="checkbox"
                     checked={(() => {
                       const filteredIndices = txs.map((tx, i) => ({ tx, i })).filter(({ tx }) => {
-                        const currentCls = tx.classification || FSEngine.classify(tx.description).code;
+                        const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
                         const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                         const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                         return matchesFilter && matchesSearch;
@@ -11271,7 +7686,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     })()}
                     onChange={(e) => {
                       const filteredIndices = txs.map((tx, i) => ({ tx, i })).filter(({ tx }) => {
-                        const currentCls = tx.classification || FSEngine.classify(tx.description).code;
+                        const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
                         const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                         const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                         return matchesFilter && matchesSearch;
@@ -11432,7 +7847,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                 {(() => {
                   // Apply filters
                   const filteredTxs = txs.map((tx, i) => ({ ...tx, originalIndex: i })).filter(tx => {
-                    const currentCls = tx.classification || FSEngine.classify(tx.description).code;
+                    const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
                     const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                     const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                     return matchesFilter && matchesSearch;
@@ -11448,7 +7863,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
 
                   return filteredTxs.map((tx, displayIndex) => {
                     const i = tx.originalIndex;
-                    const autoCls = FSEngine.classify(tx.description);
+                    const autoCls = FSEngine.classify(tx.description, tx.amount);
                     const currentCls = tx.classification || autoCls.code;
                     const isSelected = selectedTxIndices.has(i);
                     
@@ -11492,74 +7907,8 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                             color: currentCls === 'SUSPENSE' ? '#fbbf24' : '#e5e7eb', fontSize: 9, cursor: 'pointer'
                           }}
                         >
-                          <optgroup label="📈 Revenue & Income">
-                            <option value="SALES">SALES (Revenue)</option>
-                            <option value="INTEREST_INC">INTEREST INCOME</option>
-                            <option value="DIVIDEND_INC">DIVIDEND INCOME</option>
-                            <option value="RENTAL_INC">RENTAL INCOME</option>
-                            <option value="OTHER_INCOME">OTHER INCOME</option>
-                          </optgroup>
-                          <optgroup label="📦 Cost of Sales">
-                            <option value="PURCHASE">PURCHASE (COGS)</option>
-                            <option value="FREIGHT_IN">FREIGHT IN</option>
-                          </optgroup>
-                          <optgroup label="👥 Staff Costs">
-                            <option value="SALARY">SALARY & WAGES</option>
-                            <option value="EPF">EPF/KWSP</option>
-                            <option value="SOCSO">SOCSO/EIS</option>
-                            <option value="HRDF">HRDF</option>
-                          </optgroup>
-                          <optgroup label="🏢 Premises">
-                            <option value="RENT">RENT & LEASE</option>
-                            <option value="UTILITIES">UTILITIES (TNB/Water)</option>
-                            <option value="TELEPHONE">TELEPHONE & INTERNET</option>
-                          </optgroup>
-                          <optgroup label="📣 Marketing & Sales">
-                            <option value="ADVERTISING">ADVERTISING & MARKETING</option>
-                            <option value="ENTERTAINMENT">ENTERTAINMENT</option>
-                            <option value="TRAVEL">TRAVEL & TRANSPORT</option>
-                          </optgroup>
-                          <optgroup label="💼 Professional">
-                            <option value="PROFESSIONAL_FEE">PROFESSIONAL FEES</option>
-                            <option value="LICENSE_FEE">LICENSE & SUBSCRIPTION</option>
-                            <option value="INSURANCE">INSURANCE</option>
-                          </optgroup>
-                          <optgroup label="🗄️ Office & General">
-                            <option value="OFFICE_SUPPLIES">OFFICE SUPPLIES</option>
-                            <option value="REPAIR_MAINTENANCE">REPAIR & MAINTENANCE</option>
-                            <option value="CLEANING">CLEANING</option>
-                            <option value="DEPRECIATION">DEPRECIATION</option>
-                            <option value="BAD_DEBT">BAD DEBT</option>
-                            <option value="OTHER_EXPENSE">OTHER EXPENSE</option>
-                          </optgroup>
-                          <optgroup label="💰 Finance">
-                            <option value="BANK_CHARGES">BANK CHARGES</option>
-                            <option value="INTEREST_EXP">INTEREST EXPENSE</option>
-                          </optgroup>
-                          <optgroup label="📊 Balance Sheet">
-                            <option value="FIXED_ASSET">FIXED ASSET</option>
-                            <option value="LOAN">LOAN (Legacy)</option>
-                            <option value="CAPITAL">CAPITAL/DIRECTOR LOAN</option>
-                            <option value="DRAWINGS">DRAWINGS</option>
-                          </optgroup>
-                          <optgroup label="💳 Payments (↓ Liabilities)">
-                            <option value="PAY_SUPPLIER">PAY SUPPLIER (↓ AP)</option>
-                            <option value="PAY_CREDITOR">PAY CREDITOR (↓ Other Pay)</option>
-                            <option value="LOAN_REPAY_ST">LOAN REPAY - ST</option>
-                            <option value="LOAN_REPAY_LT">LOAN REPAY - LT</option>
-                            <option value="TAX_PAYMENT">TAX PAYMENT</option>
-                            <option value="GST_SST">GST/SST PAYMENT</option>
-                          </optgroup>
-                          <optgroup label="💰 Receipts">
-                            <option value="RECEIPT_DEBTOR">RECEIPT FROM DEBTOR (↓ AR)</option>
-                            <option value="DEPOSIT_RECEIVED">DEPOSIT RECEIVED</option>
-                            <option value="LOAN_DRAWDOWN">LOAN DRAWDOWN</option>
-                          </optgroup>
-                          <optgroup label="🔄 Others">
-                            <option value="TRANSFER">TRANSFER (Internal)</option>
-                            <option value="DUITNOW_OUT">DUITNOW</option>
-                            <option value="SUSPENSE">⚠ SUSPENSE (Unclassified)</option>
-                          </optgroup>
+                          {Object.keys(FSEngine.rules).map(code => <option key={code} value={code}>{choiceText(code)}</option>)}
+                          <option value="SUSPENSE">Review: unclassified</option>
                         </select>
                         <button 
                           onClick={() => setTxs(prev => prev.filter((_, j) => j !== i))}
@@ -11575,7 +7924,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
               {(classifyFilter !== 'ALL' || classifySearch) && (
                 <div style={{ padding: '8px 16px', borderTop: '1px solid rgba(75,85,99,0.2)', background: 'rgba(99,102,241,0.1)', fontSize: 10, color: '#a5b4fc' }}>
                   Showing {txs.filter(tx => {
-                    const currentCls = tx.classification || FSEngine.classify(tx.description).code;
+                    const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
                     const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                     const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                     return matchesFilter && matchesSearch;
@@ -11609,15 +7958,15 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
             {/* Summary Cards */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12, marginBottom: 16 }}>
               <div style={{ background: 'rgba(52,211,153,0.1)', border: '1px solid rgba(52,211,153,0.3)', borderRadius: 8, padding: 12, textAlign: 'center' }}>
-                <div style={{ fontSize: 10, color: '#34d399', marginBottom: 4 }}>Cash In</div>
+                <div style={{ fontSize: 10, color: '#34d399', marginBottom: 4 }}>Voucher In (including pending)</div>
                 <div style={{ fontSize: 18, fontWeight: 700, color: '#34d399' }}>{fmt(cashTxs.filter(t => t.amount > 0).reduce((s, t) => s + t.amount, 0))}</div>
               </div>
               <div style={{ background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: 8, padding: 12, textAlign: 'center' }}>
-                <div style={{ fontSize: 10, color: '#f87171', marginBottom: 4 }}>Cash Out</div>
+                <div style={{ fontSize: 10, color: '#f87171', marginBottom: 4 }}>Voucher Out (including pending)</div>
                 <div style={{ fontSize: 18, fontWeight: 700, color: '#f87171' }}>{fmt(Math.abs(cashTxs.filter(t => t.amount < 0).reduce((s, t) => s + t.amount, 0)))}</div>
               </div>
               <div style={{ background: 'rgba(99,102,241,0.1)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 8, padding: 12, textAlign: 'center' }}>
-                <div style={{ fontSize: 10, color: '#a5b4fc', marginBottom: 4 }}>Net Cash</div>
+                <div style={{ fontSize: 10, color: '#a5b4fc', marginBottom: 4 }}>Net Entered Vouchers</div>
                 <div style={{ fontSize: 18, fontWeight: 700, color: '#a5b4fc' }}>{fmt(cashTxs.reduce((s, t) => s + t.amount, 0))}</div>
               </div>
             </div>
@@ -11656,6 +8005,14 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                       <input type="number" value={cvForm.amount} onChange={e => setCvForm(p => ({...p, amount: e.target.value}))} placeholder="0.00" step="0.01" style={{ width: '100%', padding: '8px', background: 'rgba(17,24,39,0.6)', border: '1px solid rgba(75,85,99,0.3)', borderRadius: 6, color: '#e5e7eb', fontSize: 12, textAlign: 'right', boxSizing: 'border-box' }} />
                     </div>
                   </div>
+                  {cvForm.type.includes('bank') && <label style={{ fontSize: 10 }}>
+                    Transfer bank
+                    <select aria-label="New transfer bank" value={cvForm.transferBankId || ''} onChange={e => setCvForm(p => ({ ...p, transferBankId: e.target.value }))} style={{ ...inputStyle, width: '100%' }}>
+                      <option value="">Choose exact bank account</option>
+                      {banks.map(bank => <option key={bank.id} value={bank.id}>{bank.name}{bank.accNo ? ` (…${String(bank.accNo).slice(-4)})` : ''}</option>)}
+                    </select>
+                    <span style={{ color: '#fbbf24' }}>After adding, confirm the matching line from the imported bank statement.</span>
+                  </label>}
                   {!cvForm.type.includes('bank') && (
                     <div>
                       <label style={{ fontSize: 10, color: '#9ca3af', display: 'block', marginBottom: 4 }}>Classification</label>
@@ -11725,9 +8082,9 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                           <tr key={i} style={{ borderBottom: '1px solid rgba(75,85,99,0.2)' }}>
                             <td style={{ padding: 8 }}>{tx.date}</td>
                             <td style={{ padding: 8, color: '#a5b4fc' }}>{tx.reference}</td>
-                            <td style={{ padding: 8 }}>{tx.description}</td>
+                            <td style={{ padding: 8 }}>{tx.description}{cashVoucherIsTransfer(tx) && voucherMatchFields(tx, i)}</td>
                             <td style={{ padding: 8 }}>
-                              <select value={tx.classification || ''} onChange={e => setCashTxs(prev => prev.map((t, j) => j === i ? {...t, classification: e.target.value} : t))} style={{ padding: '4px', background: 'rgba(17,24,39,0.6)', border: '1px solid rgba(75,85,99,0.3)', borderRadius: 4, color: '#e5e7eb', fontSize: 10 }}>
+                              <select disabled={Boolean(tx.transferDirection)} value={tx.classification || ''} onChange={e => updateCashVoucher(i, { classification: e.target.value })} style={{ padding: '4px', background: 'rgba(17,24,39,0.6)', border: '1px solid rgba(75,85,99,0.3)', borderRadius: 4, color: '#e5e7eb', fontSize: 10 }}>
                                 <option value="">--</option>
                                 <option value="SALES">Sales</option>
                                 <option value="OTHER_INCOME">Other Income</option>
@@ -11771,7 +8128,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
             
             {/* Info Box */}
             <div style={{ marginTop: 16, padding: 12, background: 'rgba(251,191,36,0.1)', border: '1px solid rgba(251,191,36,0.3)', borderRadius: 8, fontSize: 11, color: '#fbbf24' }}>
-              <strong>💡 Cash Vouchers</strong> are for petty cash transactions that don't go through the bank.
+              <strong>💡 Cash Vouchers</strong> record petty-cash income and payments. For bank transfers, import the statement line, classify it as Cash Transfer (Bank↔Cash), and explicitly match it to the voucher. It posts one journal, not two.
             </div>
           </div>
         )}
@@ -11815,6 +8172,17 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
               </div>
             </div>
             
+            <details style={{ marginBottom: 12, padding: 10, border: '1px solid #374151', borderRadius:8 }}>
+              <summary style={{ cursor:'pointer', fontSize:12 }}>Client chart labels and account codes</summary>
+              <p style={{ fontSize:11, color:'#9ca3af' }}>Customize the display labels saved with this client file. Standard account codes and financial statement mappings stay fixed. This is not a custom posting-account editor.</p>
+              <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(235px,1fr))', gap:8 }}>
+                {Object.entries(CHART_OF_ACCOUNTS).filter(([code,acc]) => !acc.subAccount || ['4020','5020','6020','6030','2820','1910'].includes(code)).map(([code,acc]) => (
+                  <label key={code} style={{ fontSize:10 }}>{code} · {acc.name}
+                    <input aria-label={`Chart label ${code}`} maxLength={80} value={chartLabels[code] || ''} onChange={e=>setChartLabels(prev=>({...prev,[code]:e.target.value}))} placeholder={acc.name} style={{...inputStyle,display:'block'}} />
+                  </label>
+                ))}
+              </div>
+            </details>
             {/* Subledger Summary Cards - with individual export buttons */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 10, marginBottom: 16 }}>
               <div style={{ background: 'rgba(99,102,241,0.1)', borderRadius: 10, border: '1px solid rgba(99,102,241,0.3)', padding: 10, position: 'relative' }}>
@@ -12467,143 +8835,25 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
             </div>
             
             {/* Reconciliation Summary */}
-            <div style={{ marginTop: 16, padding: 16, background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)' }}>
-              <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 12 }}>📊 Subledger to GL Reconciliation</div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16 }}>
-                <div>
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 4 }}>PPE (NBV)</div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>Subledger:</span>
-                    <span style={{ fontFamily: 'monospace', color: '#a5b4fc' }}>{fmt(subledgerTotals.ppe.nbv)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>GL (Opening):</span>
-                    <span style={{ fontFamily: 'monospace', color: '#9ca3af' }}>{fmt((parseFloat(ob.fixed_asset) || 0) - Math.abs(parseFloat(ob.accumulated_depreciation) || 0))}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700, marginTop: 4, paddingTop: 4, borderTop: '1px solid rgba(75,85,99,0.3)' }}>
-                    <span>Diff:</span>
-                    {(() => {
-                      const glNBV = (parseFloat(ob.fixed_asset) || 0) - Math.abs(parseFloat(ob.accumulated_depreciation) || 0);
-                      const diff = subledgerTotals.ppe.nbv - glNBV;
-                      return (
-                        <span style={{ fontFamily: 'monospace', color: Math.abs(diff) < 1 ? '#34d399' : '#fbbf24' }}>
-                          {fmt(diff)}
-                        </span>
-                      );
-                    })()}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 4 }}>Inventory</div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>Subledger:</span>
-                    <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(subledgerTotals.inventory)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>GL (Opening):</span>
-                    <span style={{ fontFamily: 'monospace', color: '#9ca3af' }}>{fmt(parseFloat(ob.inventory) || 0)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700, marginTop: 4, paddingTop: 4, borderTop: '1px solid rgba(75,85,99,0.3)' }}>
-                    <span>Diff:</span>
-                    <span style={{ fontFamily: 'monospace', color: Math.abs(subledgerTotals.inventory - (parseFloat(ob.inventory) || 0)) < 1 ? '#34d399' : '#fbbf24' }}>
-                      {fmt(subledgerTotals.inventory - (parseFloat(ob.inventory) || 0))}
-                    </span>
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 4 }}>Trade Receivables</div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>Subledger:</span>
-                    <span style={{ fontFamily: 'monospace', color: '#fbbf24' }}>{fmt(subledgerTotals.receivables)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>GL (Opening):</span>
-                    <span style={{ fontFamily: 'monospace', color: '#9ca3af' }}>{fmt(parseFloat(ob.trade_receivables) || 0)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700, marginTop: 4, paddingTop: 4, borderTop: '1px solid rgba(75,85,99,0.3)' }}>
-                    <span>Diff:</span>
-                    <span style={{ fontFamily: 'monospace', color: Math.abs(subledgerTotals.receivables - (parseFloat(ob.trade_receivables) || 0)) < 1 ? '#34d399' : '#fbbf24' }}>
-                      {fmt(subledgerTotals.receivables - (parseFloat(ob.trade_receivables) || 0))}
-                    </span>
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 4 }}>Trade Payables</div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>Subledger:</span>
-                    <span style={{ fontFamily: 'monospace', color: '#f87171' }}>{fmt(subledgerTotals.payables)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span>GL (Opening):</span>
-                    <span style={{ fontFamily: 'monospace', color: '#9ca3af' }}>{fmt(Math.abs(parseFloat(ob.trade_payables) || 0))}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700, marginTop: 4, paddingTop: 4, borderTop: '1px solid rgba(75,85,99,0.3)' }}>
-                    <span>Diff:</span>
-                    <span style={{ fontFamily: 'monospace', color: Math.abs(subledgerTotals.payables - Math.abs(parseFloat(ob.trade_payables) || 0)) < 1 ? '#34d399' : '#fbbf24' }}>
-                      {fmt(subledgerTotals.payables - Math.abs(parseFloat(ob.trade_payables) || 0))}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            
-            {/* Borrowings Reconciliation Row */}
-            <div style={{ marginTop: 12, display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 16 }}>
-              <div>
-                <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 4 }}>Short-Term Borrowings</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                  <span>Subledger (Closing):</span>
-                  <span style={{ fontFamily: 'monospace', color: '#fb923c' }}>{fmt(subledgerTotals.shortTermBorrowings || 0)}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                  <span>Opening Balance:</span>
-                  <span style={{ fontFamily: 'monospace', color: '#9ca3af' }}>{fmt(subledgerTotals.stBorrOpening || 0)}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700, marginTop: 4, paddingTop: 4, borderTop: '1px solid rgba(75,85,99,0.3)' }}>
-                  <span>Net Movement:</span>
-                  {(() => {
-                    const movement = (subledgerTotals.shortTermBorrowings || 0) - (subledgerTotals.stBorrOpening || 0);
-                    return (
-                      <span style={{ fontFamily: 'monospace', color: Math.abs(movement) < 1 ? '#34d399' : '#fbbf24' }}>
-                        {fmt(movement)}
-                      </span>
-                    );
-                  })()}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10, color: '#9ca3af', marginBottom: 4 }}>Long-Term Borrowings</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                  <span>Subledger (Closing):</span>
-                  <span style={{ fontFamily: 'monospace', color: '#a855f7' }}>{fmt(subledgerTotals.longTermBorrowings || 0)}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                  <span>Opening Balance:</span>
-                  <span style={{ fontFamily: 'monospace', color: '#9ca3af' }}>{fmt(subledgerTotals.ltBorrOpening || 0)}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700, marginTop: 4, paddingTop: 4, borderTop: '1px solid rgba(75,85,99,0.3)' }}>
-                  <span>Net Movement:</span>
-                  {(() => {
-                    const movement = (subledgerTotals.longTermBorrowings || 0) - (subledgerTotals.ltBorrOpening || 0);
-                    return (
-                      <span style={{ fontFamily: 'monospace', color: Math.abs(movement) < 1 ? '#34d399' : '#fbbf24' }}>
-                        {fmt(movement)}
-                      </span>
-                    );
-                  })()}
-                </div>
-              </div>
-            </div>
-            
-            {/* Tip */}
-            <div style={{ marginTop: 16, padding: 12, background: 'rgba(99,102,241,0.1)', borderRadius: 8, border: '1px solid rgba(99,102,241,0.2)' }}>
-              <div style={{ fontSize: 11, color: '#a5b4fc' }}>
-                💡 <strong>Subledger Reconciliation</strong>: Compares subledger totals (CY closing) with GL opening balances (PY closing). 
-                The difference represents <strong>movement during the year</strong>. 
-                Green = no movement or matched, Yellow = movement exists (verify against transactions).
-                For PPE, difference includes depreciation impact.
-              </div>
-            </div>
+            <section aria-label="Subledger roll-forward" style={{ marginTop:16, padding:16, border:'1px solid #4b5563',borderRadius:10 }}>
+              <div style={{fontWeight:700,marginBottom:8}}>Subledger roll-forward</div>
+              {!reportsCurrent ? <p style={{fontSize:11}}>Generate or regenerate statements to compare schedules with the posted closing trial balance.</p> :
+                <div style={{overflowX:'auto'}}><table style={{width:'100%',borderCollapse:'collapse',fontSize:11}}>
+                  <thead><tr>{['Account','GL opening','GL net movement','GL closing','Schedule closing','Difference'].map(x=><th key={x} style={{padding:6,textAlign:x==='Account'?'left':'right'}}>{x}</th>)}</tr></thead>
+                  <tbody>{(res.controlChecks || []).map(({label,accounts,expected,sign})=>{
+                    const hit=res.tb.filter(row=>accounts.includes(row.acc));
+                    const opening=moneyRound(sign*hit.reduce((total,row)=>total+row.op,0));
+                    const closing=moneyRound(sign*hit.reduce((total,row)=>total+row.cl,0));
+                    const diff=moneyRound(closing-expected);
+                    return <tr key={label} style={{borderTop:'1px solid #374151'}}>
+                      <th style={{padding:6,textAlign:'left'}}>{label}</th>
+                      {[opening,moneyRound(closing-opening),closing,expected,diff].map((v,i)=><td key={i} style={{padding:6,textAlign:'right',color:i===4&&diff?'#fbbf24':undefined}}>{fmt(v)}</td>)}
+                    </tr>;
+                  })}</tbody>
+                </table></div>}
+              <p style={{fontSize:10,color:'#9ca3af'}}>Controls compare signed closing balances. Per-invoice payment allocation still requires review. Inventory is a periodic count at cost.</p>
+            </section>
+
           </div>
         )}
 
@@ -12612,7 +8862,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
               <button onClick={goBack} style={backBtnStyle}>← Subledger</button>
-              <span style={{ fontSize: 12, color: '#9ca3af' }}>Set opening balances, then generate FS</span>
+              <span style={{ fontSize: 12, color: '#9ca3af' }}>Enter each named bank and petty cash separately; totals must agree to Prior FS.</span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
             <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
@@ -12781,7 +9031,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
             <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
               <div style={{ padding: '12px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', fontWeight: 700, fontSize: 14 }}>Generate</div>
               <div style={{ padding: 16 }}>
-                {[['Banks', banks.length], ['Transactions', txs.length], ['Opening Balances', Object.keys(ob).length], ['Suspense', txs.filter(t => FSEngine.classify(t.description).code === 'SUSPENSE').length]].map(([l, v], i) => (
+                {[['Banks', banks.length], ['Transactions', txs.length], ['Opening Balances', Object.keys(ob).length], ['Suspense', txs.filter(t => FSEngine.classify(t.description, t.amount).code === 'SUSPENSE').length]].map(([l, v], i) => (
                   <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid rgba(75,85,99,0.15)', fontSize: 12 }}>
                     <span>{l}</span><span style={{ fontWeight: 600 }}>{v}</span>
                   </div>
@@ -12804,7 +9054,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                 <span style={{ fontWeight: 700, fontSize: 14 }}>Journal Entries</span>
                 <span style={{ background: 'rgba(52,211,153,0.2)', color: '#34d399', padding: '2px 8px', borderRadius: 8, fontSize: 10, fontWeight: 600 }}>{res.jes.length}</span>
                 <span style={{ fontSize: 9, color: '#6b7280' }}>
-                  (Bank: {res.jes.filter(j => j.documentType === 'BT').length} | Cash: {res.jes.filter(j => j.source === 'Cash').length} | Other: {res.jes.filter(j => !j.documentType).length})
+                  (Bank: {res.jes.filter(j => j.documentType === 'BT').length} | Cash: {res.jes.filter(j => j.source === 'Cash').length} | Matched transfers: {res.jes.filter(j => j.documentType === 'CV/BT').length} | Other: {res.jes.filter(j => !j.documentType).length})
                 </span>
               </div>
               <button onClick={goNext} style={nextBtnStyle}>Trial Balance →</button>
@@ -12822,6 +9072,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <span style={{ background: 'rgba(99,102,241,0.2)', color: '#a5b4fc', padding: '1px 5px', borderRadius: 3, fontSize: 8, fontFamily: 'monospace' }}>JE-{String(i + 1).padStart(3, '0')}</span>
                       {je.ref && <span style={{ background: 'rgba(251,191,36,0.2)', color: '#fbbf24', padding: '1px 5px', borderRadius: 3, fontSize: 8 }}>{je.ref}</span>}
+                      {je.bankReference && <span title={je.bankDescription} style={{ color: '#a5b4fc', fontSize: 8 }}>{je.bank} statement: {je.bankReference}</span>}
                       <span style={{ color: '#9ca3af', fontSize: 9 }}>{je.date}</span>
                       <span style={{ background: je.source === 'Cash' ? 'rgba(251,191,36,0.2)' : 'rgba(99,102,241,0.1)', color: je.source === 'Cash' ? '#fbbf24' : '#6b7280', padding: '1px 4px', borderRadius: 3, fontSize: 8 }}>{je.source === 'Cash' ? '💵 Cash' : je.documentType === 'BT' ? `🏦 ${je.bank}` : je.source}</span>
                       <span>{je.desc.substring(0, 35)}</span>
@@ -12867,7 +9118,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
               </div>
               {res.tb.map((r, i) => (
                 <div key={r.acc} style={{ display: 'grid', gridTemplateColumns: '140px repeat(5, 1fr)', padding: '5px 10px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, fontSize: 10 }}>
-                  <span style={{ textTransform: 'capitalize' }}>{r.acc.replace(/_/g, ' ')}</span>
+                  <span title={r.acc}>{chartCodeFor(r.acc) || 'UNMAPPED'} · {accountLabel(r.acc)}</span>
                   <span style={{ textAlign: 'right', fontFamily: 'monospace', color: '#9ca3af' }}>{fmt(r.op)}</span>
                   <span style={{ textAlign: 'right', fontFamily: 'monospace' }}>{fmt(r.dr)}</span>
                   <span style={{ textAlign: 'right', fontFamily: 'monospace' }}>{fmt(r.cr)}</span>
@@ -14722,317 +10973,63 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
         {/* DASHBOARD TAB */}
         {/* ============================================ */}
         {tab === 'dashboard' && res && (() => {
-          const dashboard = computeDashboardMetrics();
-          if (!dashboard) return <div style={{ padding: 20, textAlign: 'center', color: '#9ca3af' }}>Generate financial statements first to view dashboard.</div>;
-          
-          const { kpis, ratios, comparatives, insights } = dashboard;
-          
-          // Format helpers
-          const fmtPct = (v) => v !== null && !isNaN(v) ? v.toFixed(1) + '%' : '-';
-          const fmtRatio = (v) => v !== null && !isNaN(v) ? v.toFixed(2) : '-';
-          
-          // Comparative Donut Chart Component (CY vs PY side by side)
-          const ComparativeDonut = ({ cy, py, total, pyTotal, label, color, size = 70 }) => {
-            const cyPct = total > 0 ? (cy / total) * 100 : 0;
-            const pyPct = pyTotal > 0 ? (py / pyTotal) * 100 : 0;
-            const circumference = 2 * Math.PI * 28;
-            const cyOffset = circumference - (cyPct / 100) * circumference;
-            const pyOffset = circumference - (pyPct / 100) * circumference;
-            const growth = py > 0 ? ((cy - py) / py) * 100 : (cy > 0 ? 100 : 0);
-            
-            return (
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  {/* CY Donut */}
-                  <div style={{ position: 'relative' }}>
-                    <svg width={size} height={size} viewBox="0 0 64 64">
-                      <circle cx="32" cy="32" r="28" fill="none" stroke="rgba(75,85,99,0.3)" strokeWidth="6" />
-                      <circle 
-                        cx="32" cy="32" r="28" 
-                        fill="none" 
-                        stroke={color} 
-                        strokeWidth="6"
-                        strokeLinecap="round"
-                        strokeDasharray={circumference}
-                        strokeDashoffset={cyOffset}
-                        transform="rotate(-90 32 32)"
-                      />
-                      <text x="32" y="32" textAnchor="middle" dominantBaseline="middle" fill="#e5e7eb" fontSize="10" fontWeight="700" fontFamily="monospace">
-                        {cyPct.toFixed(0)}%
-                      </text>
-                    </svg>
-                    <div style={{ position: 'absolute', bottom: -2, left: '50%', transform: 'translateX(-50%)', fontSize: 7, color: '#9ca3af', background: 'rgba(17,24,39,0.8)', padding: '1px 4px', borderRadius: 2 }}>CY</div>
-                  </div>
-                  {/* PY Donut */}
-                  <div style={{ position: 'relative' }}>
-                    <svg width={size * 0.85} height={size * 0.85} viewBox="0 0 64 64">
-                      <circle cx="32" cy="32" r="28" fill="none" stroke="rgba(75,85,99,0.2)" strokeWidth="5" />
-                      <circle 
-                        cx="32" cy="32" r="28" 
-                        fill="none" 
-                        stroke={`${color}80`}
-                        strokeWidth="5"
-                        strokeLinecap="round"
-                        strokeDasharray={circumference}
-                        strokeDashoffset={pyOffset}
-                        transform="rotate(-90 32 32)"
-                      />
-                      <text x="32" y="32" textAnchor="middle" dominantBaseline="middle" fill="#9ca3af" fontSize="9" fontWeight="600" fontFamily="monospace">
-                        {pyPct.toFixed(0)}%
-                      </text>
-                    </svg>
-                    <div style={{ position: 'absolute', bottom: -2, left: '50%', transform: 'translateX(-50%)', fontSize: 7, color: '#6b7280', background: 'rgba(17,24,39,0.8)', padding: '1px 4px', borderRadius: 2 }}>PY</div>
-                  </div>
-                </div>
-                <div style={{ fontSize: 9, color: '#9ca3af', marginTop: 8, textAlign: 'center' }}>{label}</div>
-                <div style={{ 
-                  fontSize: 8, 
-                  padding: '2px 6px', 
-                  borderRadius: 3, 
-                  marginTop: 2,
-                  background: growth >= 0 ? 'rgba(52,211,153,0.2)' : 'rgba(248,113,113,0.2)',
-                  color: growth >= 0 ? '#34d399' : '#f87171'
-                }}>
-                  {growth >= 0 ? '▲' : '▼'} {Math.abs(growth).toFixed(1)}%
-                </div>
-              </div>
-            );
-          };
-          
-          // Comparative Bar Chart for P&L items
-          const ComparativeBar = ({ cy, py, label, color, maxVal }) => {
-            const growth = py > 0 ? ((cy - py) / py) * 100 : (cy > 0 ? 100 : 0);
-            const cyWidth = maxVal > 0 ? (Math.abs(cy) / maxVal) * 100 : 0;
-            const pyWidth = maxVal > 0 ? (Math.abs(py) / maxVal) * 100 : 0;
-            
-            return (
-              <div style={{ marginBottom: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                  <span style={{ fontSize: 10, color: '#e5e7eb', fontWeight: 500 }}>{label}</span>
-                  <div style={{ 
-                    fontSize: 9, 
-                    padding: '2px 6px', 
-                    borderRadius: 4, 
-                    background: growth >= 0 ? 'rgba(52,211,153,0.2)' : 'rgba(248,113,113,0.2)',
-                    color: growth >= 0 ? '#34d399' : '#f87171'
-                  }}>
-                    {growth >= 0 ? '▲' : '▼'} {Math.abs(growth).toFixed(1)}%
-                  </div>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  {/* CY Bar */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <div style={{ width: 24, fontSize: 8, color: '#9ca3af' }}>CY</div>
-                    <div style={{ flex: 1, height: 18, background: 'rgba(17,24,39,0.5)', borderRadius: 4, overflow: 'hidden' }}>
-                      <div style={{ 
-                        height: '100%', 
-                        width: `${cyWidth}%`, 
-                        background: `linear-gradient(90deg, ${color}, ${color}aa)`,
-                        borderRadius: 4,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'flex-end',
-                        paddingRight: 6
-                      }}>
-                        <span style={{ fontSize: 9, fontFamily: 'monospace', color: '#fff', fontWeight: 600, textShadow: '0 1px 2px rgba(0,0,0,0.5)' }}>
-                          {fmt(cy)}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                  {/* PY Bar */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <div style={{ width: 24, fontSize: 8, color: '#6b7280' }}>PY</div>
-                    <div style={{ flex: 1, height: 14, background: 'rgba(17,24,39,0.5)', borderRadius: 3, overflow: 'hidden' }}>
-                      <div style={{ 
-                        height: '100%', 
-                        width: `${pyWidth}%`, 
-                        background: `${color}50`,
-                        borderRadius: 3,
-                        border: `1px solid ${color}`,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'flex-end',
-                        paddingRight: 6
-                      }}>
-                        <span style={{ fontSize: 8, fontFamily: 'monospace', color: '#9ca3af' }}>
-                          {fmt(py)}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          };
-          
-          // Ratio Gauge Component
-          const RatioGauge = ({ title, value, min, max, target, unit = '' }) => {
-            const pct = Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100));
-            const targetPct = ((target - min) / (max - min)) * 100;
-            const isGood = value >= target;
-            
-            return (
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 8, padding: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                  <span style={{ fontSize: 9, color: '#9ca3af', textTransform: 'uppercase' }}>{title}</span>
-                  <span style={{ fontSize: 14, fontWeight: 700, color: isGood ? '#34d399' : '#fbbf24', fontFamily: 'monospace' }}>
-                    {typeof value === 'number' ? value.toFixed(unit === '%' ? 1 : 2) : value}{unit}
-                  </span>
-                </div>
-                <div style={{ height: 5, background: 'rgba(17,24,39,0.5)', borderRadius: 3, overflow: 'hidden', position: 'relative' }}>
-                  <div style={{ 
-                    height: '100%', 
-                    width: `${pct}%`, 
-                    background: isGood ? '#34d399' : '#fbbf24',
-                    borderRadius: 3
-                  }} />
-                  <div style={{ 
-                    position: 'absolute', 
-                    left: `${targetPct}%`, 
-                    top: -1, 
-                    width: 2, 
-                    height: 7, 
-                    background: '#e5e7eb',
-                    borderRadius: 1
-                  }} />
-                </div>
-                <div style={{ fontSize: 7, color: '#6b7280', marginTop: 3 }}>Target: {target}{unit}</div>
-              </div>
-            );
-          };
-          
-          // Calculate max values for bar charts
-          const isMaxVal = Math.max(kpis.revenue, comparatives.pyRevenue, kpis.grossProfit, comparatives.pyGp, Math.abs(kpis.pat), Math.abs(comparatives.pyPat), 1);
-          const bsMaxVal = Math.max(kpis.totalAssets, comparatives.pyTotalAssets, kpis.totalEquity, comparatives.pyTotalEquity, kpis.totalLiabilities, res.bs.py_totL || 0, 1);
-          
-          return (
-            <div>
-              {/* Header */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                  <button onClick={goBack} style={backBtnStyle}>← Snapshots</button>
-                  <span style={{ fontWeight: 700, fontSize: 16 }}>📊 Financial Dashboard</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10 }}>
-                    <span style={{ width: 12, height: 12, background: '#60a5fa', borderRadius: 2 }}></span>
-                    <span style={{ color: '#9ca3af' }}>CY {currentYear}</span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10 }}>
-                    <span style={{ width: 12, height: 12, background: 'rgba(96,165,250,0.3)', border: '1px solid #60a5fa', borderRadius: 2 }}></span>
-                    <span style={{ color: '#6b7280' }}>PY {priorFSYear}</span>
-                  </div>
-                </div>
-              </div>
-              
-              {/* Main Charts - Income Statement & Balance Sheet Side by Side */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginBottom: 16 }}>
-                
-                {/* Income Statement Comparative */}
-                <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 12, border: '1px solid rgba(75,85,99,0.3)', padding: 16 }}>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#60a5fa', marginBottom: 16, textTransform: 'uppercase', letterSpacing: 0.5, display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span>📈</span> Income Statement
-                  </div>
-                  <ComparativeBar cy={kpis.revenue} py={comparatives.pyRevenue} label="Revenue" color="#60a5fa" maxVal={isMaxVal} />
-                  <ComparativeBar cy={kpis.grossProfit} py={comparatives.pyGp} label="Gross Profit" color="#34d399" maxVal={isMaxVal} />
-                  <ComparativeBar cy={kpis.pat} py={comparatives.pyPat} label="Net Profit" color={kpis.pat >= 0 ? '#a78bfa' : '#f87171'} maxVal={isMaxVal} />
-                </div>
-                
-                {/* Balance Sheet Comparative */}
-                <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 12, border: '1px solid rgba(75,85,99,0.3)', padding: 16 }}>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#34d399', marginBottom: 16, textTransform: 'uppercase', letterSpacing: 0.5, display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span>🏛️</span> Balance Sheet
-                  </div>
-                  <ComparativeBar cy={kpis.totalAssets} py={comparatives.pyTotalAssets} label="Total Assets" color="#60a5fa" maxVal={bsMaxVal} />
-                  <ComparativeBar cy={kpis.totalEquity} py={comparatives.pyTotalEquity} label="Total Equity" color="#34d399" maxVal={bsMaxVal} />
-                  <ComparativeBar cy={kpis.totalLiabilities} py={res.bs.py_totL || 0} label="Total Liabilities" color="#f87171" maxVal={bsMaxVal} />
-                </div>
-              </div>
-              
-              {/* Capital Structure Comparison (Donut Charts) */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 16, marginBottom: 16 }}>
-                
-                {/* Capital Structure - CY vs PY */}
-                <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 12, border: '1px solid rgba(75,85,99,0.3)', padding: 16 }}>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', marginBottom: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                    Capital Structure (% of Assets)
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-around' }}>
-                    <ComparativeDonut 
-                      cy={kpis.totalEquity} 
-                      py={comparatives.pyTotalEquity}
-                      total={kpis.totalAssets}
-                      pyTotal={comparatives.pyTotalAssets}
-                      label="Equity" 
-                      color="#34d399" 
-                    />
-                    <ComparativeDonut 
-                      cy={kpis.totalLiabilities} 
-                      py={res.bs.py_totL || 0}
-                      total={kpis.totalAssets}
-                      pyTotal={comparatives.pyTotalAssets}
-                      label="Liabilities" 
-                      color="#f87171" 
-                    />
-                  </div>
-                  <div style={{ marginTop: 12, padding: 8, background: 'rgba(17,24,39,0.3)', borderRadius: 6, fontSize: 9, color: '#6b7280', textAlign: 'center' }}>
-                    Total Assets: CY <span style={{ color: '#e5e7eb', fontFamily: 'monospace' }}>{fmt(kpis.totalAssets)}</span> vs PY <span style={{ color: '#9ca3af', fontFamily: 'monospace' }}>{fmt(comparatives.pyTotalAssets)}</span>
-                  </div>
-                </div>
-                
-                {/* Key Ratios with Gauges */}
-                <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 12, border: '1px solid rgba(75,85,99,0.3)', padding: 16 }}>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#9ca3af', marginBottom: 12, textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                    Key Financial Ratios
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
-                    <RatioGauge title="Gross Margin" value={ratios.grossMargin} min={0} max={60} target={30} unit="%" />
-                    <RatioGauge title="Operating Margin" value={ratios.operatingMargin} min={0} max={40} target={15} unit="%" />
-                    <RatioGauge title="Return on Equity" value={ratios.roe} min={0} max={40} target={15} unit="%" />
-                    <RatioGauge title="Current Ratio" value={ratios.currentRatio} min={0} max={4} target={1.5} />
-                    <RatioGauge title="Cash Ratio" value={ratios.cashRatio} min={0} max={2} target={0.5} />
-                    <RatioGauge title="Debt to Equity" value={ratios.debtToEquity} min={0} max={3} target={1} />
-                  </div>
-                </div>
-              </div>
-              
-              {/* Financial Insights */}
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 12, border: '1px solid rgba(75,85,99,0.3)', padding: 16 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: '#f472b6', marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span>🤖</span> Financial Analysis & Insights
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 12, maxHeight: 300, overflowY: 'auto' }}>
-                  {insights.length > 0 ? insights.map((insight, i) => (
-                    <div key={i} style={{ 
-                      padding: 12, 
-                      background: insight.type === 'success' ? 'rgba(52,211,153,0.1)' : 
-                                 insight.type === 'danger' ? 'rgba(248,113,113,0.1)' : 
-                                 'rgba(251,191,36,0.1)',
-                      borderRadius: 8,
-                      borderLeft: `3px solid ${insight.type === 'success' ? '#34d399' : insight.type === 'danger' ? '#f87171' : '#fbbf24'}`
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                        <span style={{ fontSize: 14 }}>{insight.icon}</span>
-                        <span style={{ fontSize: 9, color: '#9ca3af', textTransform: 'uppercase', letterSpacing: 0.5 }}>{insight.category}</span>
-                      </div>
-                      <div style={{ fontSize: 11, fontWeight: 600, color: '#e5e7eb', marginBottom: 4 }}>{insight.title}</div>
-                      <div style={{ fontSize: 10, color: '#d1d5db', marginBottom: 6 }}>{insight.text}</div>
-                      {insight.detail && (
-                        <div style={{ fontSize: 9, color: '#9ca3af', padding: '8px', background: 'rgba(17,24,39,0.3)', borderRadius: 4 }}>
-                          💡 {insight.detail}
-                        </div>
-                      )}
-                    </div>
-                  )) : (
-                    <div style={{ gridColumn: 'span 2', color: '#6b7280', fontSize: 11, fontStyle: 'italic', textAlign: 'center', padding: 20 }}>
-                      No significant insights to report. The company appears to be in stable financial condition.
-                    </div>
-                  )}
-                </div>
-              </div>
+          const { is, bs, cf } = res;
+          const priorIS = priorManagementAvailable(priorISItems);
+          const priorBS = priorManagementAvailable(priorBSItems);
+          const amount = value => value == null ? '—' : fmt(value);
+          const percentage = (v, base) => base > 0 ? (v / base * 100).toFixed(1) + '%' : '—';
+          const ratio = (v, base) => base > 0 ? (v / base).toFixed(2) + '×' : '—';
+          const rows = [
+            ['Revenue', 'Income Statement', is.rev, priorIS ? is.py_rev : null],
+            ['Gross profit', 'Income Statement', is.gp, priorIS ? is.py_gp : null],
+            ['Operating profit', 'Income Statement', is.op, priorIS ? is.py_op : null],
+            ['Profit before tax', 'Income Statement', is.pbt, priorIS ? is.py_pbt : null],
+            ['Profit after tax', 'Income Statement', is.np, priorIS ? is.py_np : null],
+            ['Cash and bank', 'Balance Sheet', bs.cash, priorBS ? bs.py_cash : null],
+            ['Trade receivables', 'Balance Sheet', bs.tr, priorBS ? bs.py_tr : null],
+            ['Inventory', 'Balance Sheet', bs.inv, priorBS ? bs.py_inv : null],
+            ['Trade payables', 'Balance Sheet', bs.tp, priorBS ? bs.py_tp : null],
+            ['Total assets', 'Balance Sheet', bs.totA, priorBS ? bs.py_totA : null],
+            ['Total liabilities', 'Balance Sheet', bs.totL, priorBS ? bs.py_totL : null],
+            ['Total equity', 'Balance Sheet', bs.totE, priorBS ? bs.py_totE : null],
+            ['Net cash movement', 'Cash Flow', cf?.netChangeInCash, null],
+            ['Cash flow less balance sheet cash', 'Cash Flow reconciliation', cf?.difference, null],
+          ];
+          const cell = { padding: '8px 10px', textAlign: 'left', borderBottom: '1px solid #475569', whiteSpace: 'nowrap' };
+          return <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+              <button onClick={goBack} style={backBtnStyle}>← Snapshots</button>
+              <h2 style={{ margin: 0 }}>Financial Dashboard</h2>
             </div>
-          );
+            <p>Generated full-period figures · {managementPeriodLabel(bankReportingPeriod)} · RM · Unaudited</p>
+            <p>Amounts tie to the sections named below. Regenerate the statements after editing source records. Prior-year figures come from Prior Year FS when provided; verify equal period lengths and consistent classifications. Percentage changes are not shown for zero or negative prior figures.</p>
+            {Math.abs(cf?.difference || 0) >= 0.01 && <p style={{ color: '#fca5a5' }}>Review: generated cash flow does not reconcile to balance sheet cash.</p>}
+            <div style={{ overflowX: 'auto', marginBottom: 16 }}><table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead><tr>{['Measure', 'Source', 'Current period', 'Prior year ' + priorFSYear, 'Change (RM)', 'Change (%)'].map(h => <th key={h} style={cell}>{h}</th>)}</tr></thead>
+              <tbody>{rows.map(([label, source, current, previous]) => {
+                const growth = current == null ? null : growthFromPositiveBase(current, previous);
+                return <tr key={label}><th scope="row" style={cell}>{label}</th><td style={cell}>{source}</td>
+                  <td style={cell}>{amount(current)}</td><td style={cell}>{amount(previous)}</td>
+                  <td style={cell}>{amount(current == null || previous == null ? null : current - previous)}</td>
+                  <td style={cell}>{growth == null ? '—' : growth.toFixed(1) + '%'}</td></tr>;
+              })}</tbody>
+            </table></div>
+            <details style={{ marginBottom: 16 }}><summary>Ratios and definitions (no external benchmarks)</summary>
+              <ul>
+                <li>Gross margin: {percentage(is.gp, is.rev)} (gross profit ÷ revenue)</li>
+                <li>Operating margin: {percentage(is.op, is.rev)} (operating profit ÷ revenue)</li>
+                <li>Net margin: {percentage(is.np, is.rev)} (profit after tax ÷ revenue)</li>
+                <li>Current ratio: {ratio(bs.totCA, bs.totCL)} (current assets ÷ current liabilities)</li>
+                <li>Quick ratio: {ratio(bs.totCA - bs.inv, bs.totCL)} (current assets less inventory ÷ current liabilities)</li>
+                <li>Cash ratio: {ratio(bs.cash, bs.totCL)} (cash and bank ÷ current liabilities)</li>
+                <li>Liabilities to equity: {ratio(bs.totL, bs.totE)} (total liabilities ÷ closing equity)</li>
+                <li>Return on closing equity: {percentage(is.np, bs.totE)} (profit after tax ÷ closing equity)</li>
+                <li>Working capital: RM {amount(bs.totCA - bs.totCL)} (current assets less current liabilities)</li>
+              </ul>
+            </details>
+            <ManagementPlanning months={reportingPeriodMonths(bankReportingPeriod)} plan={managementPlan}
+              setPlan={setManagementPlan} annualRevenue={is.rev} annualPbt={is.pbt} />
+          </div>;
         })()}
       </main>
 

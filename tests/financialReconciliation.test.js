@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import * as accrual from '../src/accrualPostings.js';
+import { ledgerCode,clearSettlementHint } from '../src/ledgerAccounts.js';
+import * as transfer from '../src/cashTransfers.js';
+import { newPriorCashDraft } from '../src/statutoryDraft.js';
 
 // Run the production ledger from App.jsx without a DOM. Keep these tests on the
 // existing implementation until the engine is extracted from the React file.
@@ -16,7 +19,7 @@ const section = (start, end) => {
 const { engine, sampleTxs } = vm.runInNewContext(
   section('const FS_STRUCTURE =', '// CSV/Text Parser') +
   section('const sampleTxs =', 'export default function App()') +
-  '\n({ engine: FSEngine, sampleTxs });', { ...accrual }
+  '\n({ engine: FSEngine, sampleTxs });', { ...accrual, ...transfer, ledgerCode, clearSettlementHint }
 );
 const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
 
@@ -34,6 +37,7 @@ test('sample journals reconcile with the prior balance sheet and both cash flow 
     ].map(id => ({ id })),
     sampleBanks: [{ id:'maybank',name:'Maybank' }, { id:'cimb',name:'CIMB' }],
     sampleTxs,
+    newPriorCashDraft,
     MONTHS: ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],
     setOb: (opening) => { sampleOpening = opening; },
     setPriorBSItems: (items) => { samplePrior = Object.fromEntries(items.map(({id,value}) => [id, Number(value)])); },
