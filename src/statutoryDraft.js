@@ -90,7 +90,7 @@ export function statutoryDraftFramework(standard, companyType) {
 export function buildStatutoryDraft({
   result, period, priorYear, priorIncome = false, priorBalance = false, priorFields,
   priorCashVerified = false, priorCashFlow, companyName, companyRegNo,
-  companyType, standard, disclosures, ppeRegister, schedules = {}, bankLabels = {}, profitRules = {}, lang = 'EN',
+  companyType, standard, disclosures, ppeRegister, schedules = {}, bankLabels = {}, profitRules = {}, priorRevenue = {}, lang = 'EN',
 }) {
   if (!result?.is || !result?.bs || !result?.cf || !Array.isArray(result.tb) ||
     !strictCalendarDate(period?.start) || !strictCalendarDate(period?.end) || period.start > period.end) return null;
@@ -273,7 +273,6 @@ export function buildStatutoryDraft({
     ] : []),
   ];
   const tax = result.taxComputation;
-  const missingDisclosures = [];
   const evidence = (key, label) => {
     const entry = disclosures?.[key];
     const plain = value => typeof value === 'string' ? value.trim().slice(0, 6000) : '';
@@ -291,8 +290,7 @@ export function buildStatutoryDraft({
     if (entry?.status === 'not-applicable' && text && ref && key !== 'approval' && key !== 'goingConcern') {
       return label + ': ' + tr('Preparer marked not applicable. ', 'Penyedia menandakan tidak berkenaan. ') + text + appendix;
     }
-    missingDisclosures.push(label);
-    return label + ': ' + tr('Not supplied or not supported by a source reference.', 'Tidak dibekalkan atau tiada rujukan sumber sokongan.');
+    return null;
   };
   const roll = (accounts, key, sign = 1) => {
     const matching = tb.filter(r => accounts.includes(r.acc));
@@ -384,6 +382,7 @@ export function buildStatutoryDraft({
     const detail = analyseRows(analysis,labels);
     return [{title:label,rows:[...detail,{label:tr('Total','Jumlah'),values:[num(reported),null],kind:'subtotal'}]},...(extra?[extra]:[])];
   };
+  const onlyMatched = (label, analysis, labels, reported) => analysis.status==='matched' ? describe(label,analysis,labels,reported) : [];
   const arAge = tradeSchedule(schedules.tradeReceivables,bs.tr,period.end);
   const apAge = tradeSchedule(schedules.tradePayables,bs.tp,period.end);
   const ageBasis = tr('Ageing uses due dates and the outstanding amounts entered in the period-end schedule; verify payment cut-off and credit allocations. It is not an impairment assessment.',
@@ -407,12 +406,27 @@ export function buildStatutoryDraft({
       lc('Closing balance','Baki akhir',balance,null,'subtotal'),
     ]}];
   };
+  const incomeEntries = (group, values=is.details||{}) =>
+    Object.entries(values).filter(([code])=>Object.hasOwn(profitRules,code)&&profitRules[code].type===group);
+  const revenueEn = {SALES:'Sales',SERVICE_REVENUE:'Services'};
+  const revenueBm = {SALES:'Jualan',SERVICE_REVENUE:'Perkhidmatan'};
+  const nowRevenue = analyseSchedule(incomeEntries('revenue'),is.rev,entry=>entry);
+  const thenRevenue = priorIncome ? analyseSchedule(incomeEntries('revenue',priorRevenue),is.py_rev,entry=>entry) : {status:'missing'};
+  const nowStreams = new Map(nowRevenue.items), thenStreams = new Map(thenRevenue.items);
+  const revenueCategories = [...new Set([...nowStreams.keys(),...thenStreams.keys()])].map(key=>({
+    label:(bm?revenueBm:revenueEn)[key]||profitRules[key]?.label||key,
+    values:[nowStreams.get(key)??null,thenStreams.get(key)??null],kind:'indent',
+  }));
+  const staffEntries = Object.entries(is.details||{}).filter(([key,value])=>profitRules[key]?.type==='expense'&&profitRules[key]?.group==='Staff'&&num(value)!==null);
+  const recordedStaff = staffEntries.length ? round(staffEntries.reduce((sum,[,amount])=>sum+amount,0)) : null;
+  const revenueCheck = tr('The breakdown uses reconciled revenue accounts. Confirm that the categories reflect how contractual revenue and cash flows differ; this schedule does not establish contract balances or performance obligations.',
+    'Pecahan ini menggunakan akaun hasil yang direkonsiliasi. Sahkan kategori mencerminkan perbezaan hasil kontrak dan aliran tunai; jadual ini tidak mengesahkan baki kontrak atau obligasi pelaksanaan.');
   const profitAnalysis = [
-    ['revenue',is.rev,'Revenue','Hasil'],['cogs',is.cos,'Cost of sales','Kos jualan'],
+    ['cogs',is.cos,'Cost of sales','Kos jualan'],
     ['expense',is.adm,'Administrative expenses','Perbelanjaan pentadbiran'],['other_income',is.oi,'Other income','Pendapatan lain'],
     ['other_expense',is.oe,'Other expenses','Perbelanjaan lain'],['finance',is.fin,'Finance costs','Kos kewangan'],
   ].flatMap(([group,amount,en,ms])=>{
-    const entries=Object.entries(is.details||{}).filter(([code])=>Object.hasOwn(profitRules,code)&&profitRules[code].type===group);
+    const entries=incomeEntries(group);
     return describe(tr(en+' by posted account',ms+' mengikut akaun diposkan'),analyseSchedule(entries,amount,entry=>entry),
       Object.fromEntries(entries.map(([code])=>[code,profitRules[code].label||code])),amount);
   });
@@ -423,7 +437,8 @@ export function buildStatutoryDraft({
   };
   const noteClassRows = ppeClasses?.map(group=>({title:group.label,columns:ppeCol,rows:[
     ppeRow(tr('Opening balance','Baki awal'),group.opening,-group.openingDep),
-    ppeRow(tr('Additions and depreciation charge','Tambahan dan caj susut nilai'),group.additions,-group.depreciation),
+    ppeRow(tr('Additions','Tambahan'),group.additions,0),
+    ppeRow(tr('Depreciation charge','Caj susut nilai'),0,-group.depreciation),
     ppeRow(tr('Closing balance','Baki akhir'),group.cost,-group.closeDep,'subtotal'),
   ]}));
   const priorTrade = shownPrior(kb(bs.py_tr),comparativeField['Trade receivables']);
@@ -463,22 +478,29 @@ export function buildStatutoryDraft({
       evidence('significantJudgements', tr('Significant judgements and estimation uncertainty', 'Pertimbangan penting dan ketidakpastian anggaran')),
       evidence('goingConcern', tr('Going concern assessment and material uncertainties', 'Penilaian usaha berterusan dan ketidakpastian material')),
     ] },
-    { title: tr('3. Revenue and expense information', '3. Maklumat hasil dan perbelanjaan'),
+    { title: tr('3. Revenue and material expenses', '3. Hasil dan perbelanjaan material'),
       rows: [
-        lc('Revenue as posted', 'Hasil diposkan', is.rev, ky(is.py_rev)),
+        heading('Revenue by recorded stream','Hasil mengikut aliran direkodkan'),
+        ...revenueCategories,
+        lc('Total revenue', 'Jumlah hasil', is.rev, ky(is.py_rev),'subtotal'),
+        heading('Recorded expenses and other income','Perbelanjaan dan pendapatan lain direkodkan'),
         lc('Cost of sales as posted', 'Kos jualan diposkan', is.cos, ky(is.py_cos)),
         lc('Administrative expenses', 'Perbelanjaan pentadbiran', is.adm, ky(is.py_totalAdm ?? is.py_adm)),
         lc('Other income', 'Pendapatan lain', is.oi, ky(is.py_oi)),
         lc('Other expenses', 'Perbelanjaan lain', is.oe, ky(is.py_oe)),
+        lc('Staff costs in recorded staff accounts','Kos kakitangan dalam akaun kakitangan direkodkan',recordedStaff,null),
         lc('Depreciation as posted in profit or loss', 'Susut nilai diposkan dalam untung rugi', is.dep ?? adj.depreciation, ky(is.py_dep)),
         lc('Finance costs as posted', 'Kos kewangan diposkan', is.fin, ky(is.py_fin)),
-      ], paragraphs: [...profitAnalysis,evidence('revenueBreakdown', tr('Revenue disaggregation and contract balances', 'Pecahan hasil dan baki kontrak'))] },
+      ], paragraphs: [
+        ...(revenueCategories.length||is.rev ? [revenueCheck] : []),
+        evidence('revenueBreakdown', tr('Revenue and contract balances', 'Hasil dan baki kontrak')),
+        ...(framework.key==='MFRS' ? [evidence('materialExpenses',tr('Material expenses and expense-by-nature disclosures','Perbelanjaan material dan pendedahan mengikut jenis'))] : []),
+      ] },
     { title: tr('4. PPE gross cost and accumulated depreciation movements', '4. Pergerakan kos kasar dan susut nilai terkumpul HLP'),
       columns: ppeCol, rows: ppRows, paragraphs: [
-        ...(noteClassRows || [tr('A class-level register reconciliation was not available from the supported inputs; review the aggregate posted movements shown above.','Rekonsiliasi daftar mengikut kelas tidak tersedia daripada input yang disokong; semak pergerakan agregat yang diposkan di atas.')]),
+        ...(noteClassRows??[]),
 
-        tr('Movement columns use posted debits and credits only, not assumptions about purchases, depreciation, disposals or revaluation. Reconcile to the asset register for each class, separate additions, disposals and other movements, and provide comparative details as applicable.', 'Lajur pergerakan menggunakan debit dan kredit diposkan sahaja, bukan andaian mengenai pembelian, susut nilai, pelupusan atau penilaian semula. Rekonsiliasi dengan daftar aset bagi setiap kelas, asingkan tambahan, pelupusan dan pergerakan lain, dan bekalkan butiran perbandingan jika berkenaan.'),
-        ...(ppOpening.some(x => x === null) ? [tr('A dash means opening or movement detail was not available from the ledger, not zero.', 'Tanda sengkang bermaksud butiran awal atau pergerakan tiada daripada lejar, bukan sifar.')] : []),
+        ...(!noteClassRows&&ppRows.some(r=>r.values.some(v=>v!=null)) ? [tr('Movement rows reflect posted debits and credits.','Baris pergerakan mencerminkan debit dan kredit diposkan.')] : []),
       ] },
     { title: tr('5. Trade and other receivables','5. Penghutang perdagangan dan penghutang lain'),
       rows:[
@@ -486,13 +508,8 @@ export function buildStatutoryDraft({
         ...noteComposition(arOther,otherAr,'Other receivables and prepayments','Penghutang lain dan prabayaran',bs.or,kb(bs.py_or)),
         lc('Total trade and other receivables','Jumlah penghutang perdagangan dan lain',total(bs.tr,bs.or),total(priorTrade,priorOtherAr),'total'),
       ], paragraphs:[
-        ...describe(tr('Trade receivables ageing','Pengumuran penghutang perdagangan'),arAge,ageing,bs.tr,ageBasis),
-        ...(arOther.status==='matched'?[]:describe(tr('Other receivables and prepayments by class','Penghutang lain dan prabayaran mengikut kelas'),arOther,otherAr,bs.or)),
-        ...netArApMovement('trade_receivables',bs.tr,1,tr('Trade receivables ledger movement','Pergerakan lejar penghutang perdagangan')),
-        ...netArApMovement('other_receivables',bs.or,1,tr('Other receivables ledger movement','Pergerakan lejar penghutang lain')),
         ...(priorBalance ? [classificationPrior] : []),
         evidence('receivablesComment',tr('Credit terms, impairment and supplementary information','Terma kredit, rosot nilai dan maklumat tambahan')),
-        tr('The ageing does not determine the loss allowance. Verify gross balances, impairment, material related-party amounts and credit terms separately. Missing information does not mean nil.','Pengumuran tidak menentukan elaun kerugian. Sahkan baki kasar, rosot nilai, amaun pihak berkaitan yang material dan terma kredit secara berasingan. Maklumat yang tiada tidak bermaksud sifar.'),
       ] },
     { title: tr('6. Payables, borrowings and financial risks', '6. Pemiutang, pinjaman dan risiko kewangan'),
       rows: [
@@ -510,34 +527,23 @@ export function buildStatutoryDraft({
         ...(unallocatedDebtChange!==null&&unallocatedDebtChange!==0?[lc('Other financing movement to explain','Pergerakan pembiayaan lain untuk dijelaskan',unallocatedDebtChange,null)]:[]),
       ],
       paragraphs: [
-        ...describe(tr('Trade payables ageing','Pengumuran pemiutang perdagangan'),apAge,ageing,bs.tp,tr('Ageing uses the supplied period-end schedule; verify payment cut-off and credit allocations.','Pengumuran menggunakan jadual akhir tempoh yang dibekalkan; sahkan pisah batas bayaran dan peruntukan kredit.')),
-        ...(apOther.status==='matched'?[]:describe(tr('Other payables and accruals by class','Pemiutang lain dan akruan mengikut kelas'),apOther,otherAp,bs.op)),
-        ...netArApMovement('trade_payables',bs.tp,-1,tr('Trade payables ledger movement','Pergerakan lejar pemiutang perdagangan')),
-        ...describe(tr('Short-term borrowings by facility type','Pinjaman jangka pendek mengikut jenis kemudahan'),analyseSchedule(schedules.shortTermBorrowings,bs.borr,loanBalance),loanLabels,bs.borr),
-        ...describe(tr('Long-term borrowings by facility type','Pinjaman jangka panjang mengikut jenis kemudahan'),analyseSchedule(schedules.longTermBorrowings,bs.ltBorr,loanBalance),loanLabels,bs.ltBorr),
+        ...onlyMatched(tr('Short-term borrowings by facility type','Pinjaman jangka pendek mengikut jenis kemudahan'),analyseSchedule(schedules.shortTermBorrowings,bs.borr,loanBalance),loanLabels,bs.borr),
+        ...onlyMatched(tr('Long-term borrowings by facility type','Pinjaman jangka panjang mengikut jenis kemudahan'),analyseSchedule(schedules.longTermBorrowings,bs.ltBorr,loanBalance),loanLabels,bs.ltBorr),
         ...(priorBalance ? [classificationPrior] : []),
         evidence('payablesComment',tr('Payables terms and supplementary information','Terma pemiutang dan maklumat tambahan')),
         evidence('loanSecurity', tr('Borrowing security, terms, maturities and covenants', 'Cagaran, syarat, tempoh matang dan kovenan pinjaman')),
         evidence('financialRisks', tr('Credit, liquidity and market risks', 'Risiko kredit, kecairan dan pasaran')),
-        tr('Obtain contractual maturity analysis and verify collateral, covenant breaches and defaults where relevant. The balances alone do not establish whether any of these conditions exist.', 'Dapatkan analisis kematangan kontrak dan sahkan cagaran, pelanggaran kovenan dan kemungkiran jika relevan. Baki sahaja tidak mengesahkan sama ada keadaan tersebut wujud.'),
       ] },
     ...(!sole ? [{
-      title: tr('7. Booked tax and draft tax calculation', '7. Cukai direkodkan dan pengiraan cukai draf'),
+      title: tr('7. Income tax', '7. Cukai pendapatan'),
       rows: [
         lc('Accounting profit / (loss) before tax', 'Untung / (rugi) perakaunan sebelum cukai', is.pbt, ky(is.py_pbt)),
-        lc('Add-backs recorded by tax estimator', 'Tambah balik direkodkan oleh penganggar cukai', tax?.totalAddBack, null),
-        lc('Adjusted profit in estimator', 'Untung terlaras dalam penganggar', tax?.adjustedProfit, null),
-        lc('Capital allowance absorbed in estimator', 'Elaun modal diserap dalam penganggar', neg(tax?.capitalAllowance), null),
-        lc('Other deductions in estimator', 'Potongan lain dalam penganggar', neg(tax?.otherDeductions), null),
-        lc('Estimated chargeable income', 'Anggaran pendapatan bercukai', tax?.taxableIncome, null),
-        lc('Estimated net tax in tax calculation', 'Anggaran cukai bersih dalam pengiraan', tax?.estimateAvailable === false ? null : tax?.netTax, null),
         lc('Current tax expense / (credit) posted to current tax account', 'Perbelanjaan / (kredit) diposkan ke akaun cukai semasa', currentTaxExpense, null),
         lc('Deferred tax expense / (credit) posted to deferred tax account', 'Perbelanjaan / (kredit) diposkan ke akaun cukai tertunda', deferredTaxExpense, null),
         lc('Tax expense / (credit) booked in P&L', 'Perbelanjaan / (kredit) cukai direkodkan dalam untung rugi', is.tax, ky(is.py_tax)),
         lc('Income tax payments / (refunds), net', 'Bayaran / (bayaran balik) cukai pendapatan bersih', cf.taxPaid, null),
         lc('Closing current tax recoverable', 'Cukai semasa boleh diperoleh semula pada penutupan', bs.taxPrepaid, kb(bs.py_taxPrepaid)),
         lc('Closing deferred tax liability recorded', 'Liabiliti cukai tertunda direkodkan pada penutupan', bs.defTax, kb(bs.py_defTax)),
-        lc('Difference: posted total tax less available estimate', 'Perbezaan: jumlah cukai diposkan tolak anggaran tersedia', tax?.estimateAvailable === false ? null : total(is.tax, neg(tax?.netTax)), null),
         lc('Closing current tax payable', 'Cukai semasa kena dibayar pada penutupan', bs.taxPay, kb(bs.py_taxPay)),
       ],
       paragraphs: [
@@ -545,7 +551,6 @@ export function buildStatutoryDraft({
           actualTaxRates[0].toFixed(2) + '%' + (actualTaxRates[1] == null ? '.' : tr('; prior period ', '; tempoh terdahulu ') + actualTaxRates[1].toFixed(2) + '%.')]),
         evidence('taxReconciliation', tr('Applicable rate and reconciliation of tax expense', 'Kadar terpakai dan rekonsiliasi perbelanjaan cukai')),
         evidence('deferredTax', tr('Temporary differences, tax losses and deferred tax recognition', 'Perbezaan sementara, kerugian cukai dan pengiktirafan cukai tertunda')),
-        tr('This is the draft tax computation, not a complete tax-rate reconciliation. Verify reconciling items, rate eligibility, tax paid, deferred tax and booked amounts separately.', 'Ini ialah pengiraan cukai draf, bukan rekonsiliasi kadar cukai yang lengkap. Sahkan item rekonsiliasi, kelayakan kadar, cukai dibayar, cukai tertunda dan amaun yang direkodkan secara berasingan.'),
       ],
     }] : []),
     { title: tr('8. Other evidence-dependent disclosures', '8. Pendedahan lain yang bergantung pada bukti'), paragraphs: [
@@ -553,12 +558,11 @@ export function buildStatutoryDraft({
       evidence('contingencies', tr('Provisions and contingent liabilities or assets', 'Peruntukan serta liabiliti atau aset luar jangka')),
       evidence('relatedParties', tr('Related parties, balances and transactions', 'Pihak berkaitan, baki dan urus niaga')),
       evidence('subsequentEvents', tr('Events after the reporting period', 'Peristiwa selepas tempoh pelaporan')),
-      tr('Preparer notes and references above are not verified by Ashcore. This export does not create or validate an SSM MBRS/XBRL submission.', 'Nota dan rujukan penyedia di atas tidak disahkan oleh Ashcore. Eksport ini tidak menghasilkan atau mengesahkan serah simpan SSM MBRS/XBRL.'),
     ] },
-    { title: tr('9. Intangible assets and investments','9. Aset tak ketara dan pelaburan'), rows:[
+    ...([bs.intangibles,bs.investments,shownPrior(kb(bs.py_intangibles),comparativeField['Intangible assets']),shownPrior(kb(bs.py_investments),comparativeField['Investments'])].some(v=>num(v)!==null&&v!==0) ? [{ title: tr('9. Intangible assets and investments','9. Aset tak ketara dan pelaburan'), rows:[
       lc('Intangible assets','Aset tak ketara',bs.intangibles,kb(bs.py_intangibles)),
       lc('Investments','Pelaburan',bs.investments,kb(bs.py_investments)),
-    ], paragraphs:[tr('Where material, reconcile asset classes to their registers and document the applicable recognition, impairment and measurement policies. The figures here are recorded balances, not a fair value or recoverability assessment.','Jika material, rekonsiliasi kelas aset dengan daftar dan dokumenkan dasar pengiktirafan, rosot nilai dan pengukuran. Amaun ini ialah baki direkodkan, bukan penilaian nilai saksama atau kebolehpulihan.')] },
+    ], paragraphs:[tr('Where material, reconcile asset classes to their registers and document the applicable recognition, impairment and measurement policies. The figures here are recorded balances, not a fair value or recoverability assessment.','Jika material, rekonsiliasi kelas aset dengan daftar dan dokumenkan dasar pengiktirafan, rosot nilai dan pengukuran. Amaun ini ialah baki direkodkan, bukan penilaian nilai saksama atau kebolehpulihan.')] }] : []),
     { title: sole ? tr('10. Owner capital and accumulated results','10. Modal pemilik dan keputusan terkumpul') : tr('10. Share capital, reserves and comprehensive income','10. Modal saham, rizab dan pendapatan komprehensif'), rows:[
       {label:capitalLabel,values:[num(bs.cap),kb(bs.py_cap)]},
       lc('Retained earnings or accumulated results','Pendapatan tertahan atau keputusan terkumpul',currentRetained,kb(bs.py_ret)),
@@ -567,34 +571,60 @@ export function buildStatutoryDraft({
       ...(!sole ? [
         evidence('otherComprehensiveIncome', tr('Current-period other comprehensive income assessment','Penilaian pendapatan komprehensif lain tempoh semasa')),
         ...(priorIncome ? [evidence('priorOtherComprehensiveIncome',tr('Prior-period other comprehensive income assessment','Penilaian pendapatan komprehensif lain tempoh terdahulu'))] : []),
-        ...(currentOCI===null ? [tr('Other comprehensive income has not been quantified by Ashcore; the dash is not zero. Confirm it is nil or complete the recognition, presentation and tax effects outside this draft before issue.','Pendapatan komprehensif lain belum dikuantifikasi oleh Ashcore; tanda sengkang bukan sifar. Sahkan sifar atau lengkapkan pengiktirafan, pembentangan dan kesan cukai di luar draf ini sebelum diterbitkan.')] : []),
       ] : []),
       ...equityNotes,
-      ...(sole ? [] : [tr('Verify share classes, issued shares, shareholder movements and any distributions with the share register and resolutions. The recorded RM balances do not establish those details.', 'Sahkan kelas saham, saham diterbitkan, pergerakan pemegang saham dan agihan dengan daftar saham serta resolusi. Baki RM direkodkan tidak membuktikan butiran tersebut.')]),
     ] },
     { title: tr('11. Cash flow and cash equivalents','11. Aliran tunai dan setara tunai'), rows:[
-      lc('Cash and cash equivalents at beginning of period','Tunai dan setara tunai pada awal tempoh',cf.openingCash,pc('openingCash')),
-      lc('Net cash from operating activities','Tunai bersih daripada aktiviti operasi',cf.netOperating,pc('netOperating')),
-      lc('Net cash from investing activities','Tunai bersih daripada aktiviti pelaburan',cf.netInvesting,pc('netInvesting')),
-      lc('Net cash from financing activities','Tunai bersih daripada aktiviti pembiayaan',cf.netFinancing,pc('netFinancing')),
-      lc('Cash and cash equivalents at end of period','Tunai dan setara tunai pada akhir tempoh',cf.closingCash,pc('closingCash') ?? kb(priorCashVerified ? bs.py_cash : null)),
+      lc('Cash on hand','Tunai di tangan',num(bs.cashInHand)??(cashDetails.status==='matched'?0:null),null),
+      lc('Cash at bank as recorded','Tunai di bank seperti direkodkan',num(bs.cash)===null||cashDetails.status!=='matched'?null:round(bs.cash-component(bs.cashInHand)),null),
+      lc('Total cash and bank in the statement of financial position','Jumlah tunai dan bank dalam penyata kedudukan kewangan',bs.cash,kb(priorCashVerified?bs.py_cash:null),'subtotal'),
+      lc('Cash and cash equivalents at end of period per cash flow','Tunai dan setara tunai pada akhir tempoh mengikut aliran tunai',cf.closingCash,pc('closingCash') ?? kb(priorCashVerified ? bs.py_cash : null)),
       lc('Difference: closing cash flow less balance sheet cash','Perbezaan: penutupan aliran tunai tolak tunai kunci kira-kira',cf.difference,null),
     ], paragraphs:[
-      ...describe(tr('Cash and bank by posted account','Tunai dan bank mengikut akaun diposkan'),cashDetails,cashNames,bs.cash),
       evidence('cashComment',tr('Cash restrictions and supplementary information','Sekatan tunai dan maklumat tambahan')),
       tr('The closing cash flow figure is compared with cash on the statement of financial position. Review any classifications, cash restrictions and non-cash financing changes not documented in the ledger.','Amaun penutupan aliran tunai dibandingkan dengan tunai pada penyata kedudukan kewangan. Semak pengelasan, sekatan tunai dan perubahan pembiayaan bukan tunai yang tidak didokumenkan dalam lejar.'),
     ] },
     { title: tr('12. Inventories','12. Inventori'), rows:[
-      ...noteComposition(stock,stockLabels,'Inventories','Inventori',bs.inv,kb(bs.py_inv)),
+      ...noteComposition(stock.items?.some(([key])=>!Object.hasOwn(stockLabels,key)||key==='UNCLASSIFIED')?{status:'missing'}:stock,stockLabels,'Inventories','Inventori',bs.inv,kb(bs.py_inv)),
     ], paragraphs:[
-      ...(stock.status==='matched'?[]:describe(tr('Inventory by class at recorded cost','Inventori mengikut kelas pada kos direkodkan'),stock,stockLabels,bs.inv)),
       ...(priorBalance ? [classificationPrior] : []),
       evidence('inventoryComment',tr('Write-downs, pledges and supplementary information','Turun nilai, cagaran dan maklumat tambahan')),
-      tr('The cost schedule alone does not establish net realisable value or whether stock was pledged.','Jadual kos sahaja tidak membuktikan nilai boleh direalisasi bersih atau sama ada stok dicagarkan.'),
     ] },
-    ...(missingDisclosures.length ? [{title: tr('Evidence outstanding before issue', 'Bukti belum disediakan sebelum terbitan'),
-      paragraphs: [tr('Missing or unsupported: ', 'Tiada atau tidak disokong: ') + missingDisclosures.join('; ') + '.']}] : []),
+
   ];
+  const workingPapers = [
+    ...profitAnalysis,
+    ...describe(tr('Stock count by recorded category','Kiraan stok mengikut kategori direkodkan'),stock,stockLabels,bs.inv),
+    ...describe(tr('Other receivables and prepayments by class','Penghutang lain dan prabayaran mengikut kelas'),arOther,otherAr,bs.or),
+    ...describe(tr('Other payables and accruals by class','Pemiutang lain dan akruan mengikut kelas'),apOther,otherAp,bs.op),
+    ...describe(tr('Trade receivables ageing','Pengumuran penghutang perdagangan'),arAge,ageing,bs.tr,ageBasis),
+    ...netArApMovement('trade_receivables',bs.tr,1,tr('Trade receivables ledger movement','Pergerakan lejar penghutang perdagangan')),
+    ...netArApMovement('other_receivables',bs.or,1,tr('Other receivables ledger movement','Pergerakan lejar penghutang lain')),
+    ...describe(tr('Trade payables ageing','Pengumuran pemiutang perdagangan'),apAge,ageing,bs.tp),
+    ...netArApMovement('trade_payables',bs.tp,-1,tr('Trade payables ledger movement','Pergerakan lejar pemiutang perdagangan')),
+    ...describe(tr('Cash and bank by posted account','Tunai dan bank mengikut akaun diposkan'),cashDetails,cashNames,bs.cash),
+    ...(!sole && tax ? [{title:tr('Tax estimate (not the statutory tax reconciliation)','Anggaran cukai (bukan rekonsiliasi cukai berkanun)'),rows:[
+        lc('Add-backs recorded by tax estimator', 'Tambah balik direkodkan oleh penganggar cukai', tax?.totalAddBack, null),
+        lc('Adjusted profit in estimator', 'Untung terlaras dalam penganggar', tax?.adjustedProfit, null),
+        lc('Capital allowance absorbed in estimator', 'Elaun modal diserap dalam penganggar', neg(tax?.capitalAllowance), null),
+        lc('Other deductions in estimator', 'Potongan lain dalam penganggar', neg(tax?.otherDeductions), null),
+        lc('Estimated chargeable income', 'Anggaran pendapatan bercukai', tax?.taxableIncome, null),
+        lc('Estimated net tax in tax calculation', 'Anggaran cukai bersih dalam pengiraan', tax?.estimateAvailable === false ? null : tax?.netTax, null),
+        lc('Difference: posted total tax less available estimate', 'Perbezaan: jumlah cukai diposkan tolak anggaran tersedia', tax?.estimateAvailable === false ? null : total(is.tax, neg(tax?.netTax)), null),
+    ]}] : []),
+  ];
+  const noteNumbers = new Map();
+  const availableNotes = notes.flatMap(note=>{
+    const paragraphs=note.paragraphs.filter(x=>typeof x==='string');
+    const schedules=note.paragraphs.filter(x=>x&&typeof x==='object');
+    if (!paragraphs.length && !schedules.length && !note.rows?.some(row=>row.values.some(v=>v!=null))) return [];
+    const match=/^(\d+)\. (.*)$/.exec(note.title);
+    if (!match) return [{...note,paragraphs,schedules}];
+    const number=noteNumbers.size+1;
+    noteNumbers.set(Number(match[1]),number);
+    return [{...note,title:number+'. '+match[2],paragraphs,schedules}];
+  });
+  const renumber = rows => rows.map(row=>row.note?{...row,note:noteNumbers.get(row.note)}:row);
   return {
     lang: bm ? 'ms' : 'en', who, companyRegNo,
     startDate:start, endDate:end, statutoryCompany:framework.statutoryCompany,
@@ -608,22 +638,19 @@ export function buildStatutoryDraft({
     columns: periodCols,
     sections: [
       { key: 'position', title: tr('Statement of financial position', 'Penyata kedudukan kewangan'),
-        sheet: tr('Balance Sheet', 'Kedudukan Kewangan'), rows: position, columns: periodCols,
+        sheet: tr('Balance Sheet', 'Kedudukan Kewangan'), rows: renumber(position), columns: periodCols,
         footnotes: priorBalance ? [tr('Prior-year totals use the supplied balances. An individual comparative not supplied is not shown as nil. Review the complete prior signed accounts before issue.','Jumlah tahun terdahulu menggunakan baki yang dibekalkan. Perbandingan baris yang tidak dibekalkan tidak ditunjukkan sebagai sifar. Semak akaun terdahulu yang ditandatangani sebelum terbitan.')] : [] },
       { key: 'profit', title: sole ? tr('Statement of profit or loss','Penyata untung rugi') : tr('Statement of profit or loss and other comprehensive income','Penyata untung rugi dan pendapatan komprehensif lain'),
-        sheet: tr('Income Statement', 'Penyata Pendapatan'), rows: profit, columns: periodCols },
+        sheet: tr('Income Statement', 'Penyata Pendapatan'), rows: renumber(profit), columns: periodCols },
       { key: 'equity', title: tr(sole ? 'Owner equity movement' : 'Statement of changes in equity', sole ? 'Pergerakan ekuiti pemilik' : 'Penyata perubahan ekuiti'),
-        sheet: tr('Changes in Equity', 'Perubahan Ekuiti'), rows: equity, columns: [capitalLabel, retainedLabel, ...(showReserves ? [tr('Other reserves','Rizab lain')] : []), tr('Total equity', 'Jumlah ekuiti')], footnotes: equityNotes },
+        sheet: tr('Changes in Equity', 'Perubahan Ekuiti'), rows: renumber(equity), columns: [capitalLabel, retainedLabel, ...(showReserves ? [tr('Other reserves','Rizab lain')] : []), tr('Total equity', 'Jumlah ekuiti')], footnotes: equityNotes },
       { key: 'cash', title: tr('Statement of cash flows (indirect)', 'Penyata aliran tunai (tidak langsung)'),
-        sheet: tr('Cash Flow', 'Aliran Tunai'), rows: cash, columns: periodCols,
+        sheet: tr('Cash Flow', 'Aliran Tunai'), rows: renumber(cash), columns: periodCols,
         footnotes: priorCash.status === 'verified'
           ? [tr('Prior cash-flow summary matched to prior balance sheet cash. Source entered by preparer: ', 'Ringkasan aliran tunai terdahulu dipadankan dengan tunai kunci kira-kira. Sumber dimasukkan oleh penyedia: ') + priorCash.sourceRef + '.',
             tr('Only opening/closing and net flow totals were supplied. Prior activity detail is not supplied; a dash is not zero.', 'Hanya baki awal/akhir dan jumlah aliran bersih diberikan. Butiran aktiviti terdahulu tidak diberikan; tanda sengkang bukan sifar.')]
           : [tr('Prior-period cash flow activity and opening cash are not provided. The prior closing balance is shown only if supplied from prior financial position data. Dashes mean no comparative supplied, not zero.', 'Aktiviti aliran tunai dan baki awal tempoh terdahulu tidak diberikan. Baki penutup terdahulu dipaparkan hanya jika dibekalkan daripada kedudukan kewangan terdahulu. Tanda sengkang bermaksud data perbandingan tidak diberikan, bukan sifar.') ] },
-    ], notes:notes.map(note=>({...note,
-      schedules:note.paragraphs.filter(x=>typeof x==='object'),
-      paragraphs:note.paragraphs.filter(x=>typeof x==='string'),
-    })), notesSheet: tr('Notes', 'Nota'),
+    ], notes:availableNotes, notesSheet: tr('Notes', 'Nota'), workingPapers, workingPapersSheet: tr('Working Papers','Kertas Kerja'),
   };
 }
 
@@ -647,5 +674,9 @@ export function statutoryDraftWorkbookRows(model) {
       ...n.paragraphs.map(p => [p]), [],
     ])],
   });
+  if (model.workingPapers?.length) sheets.push({name:model.workingPapersSheet,rows:[
+    ...header(model.lang==='ms'?'Jadual sokongan, bukan nota berkanun':'Supporting schedules, not statutory notes'),
+    ...model.workingPapers.flatMap(block=>typeof block==='string'?[[block]]:[[block.title],[model.labelCol,...model.columns],...format(block.rows),[]]),
+  ]});
   return sheets;
 }

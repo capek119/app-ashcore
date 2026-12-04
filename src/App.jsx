@@ -4088,6 +4088,7 @@ export default function App() {
         shortTermBorrowings, longTermBorrowings},
       bankLabels: Object.fromEntries(banks.map(bank => [namedBankKey(bank.name), bank.name])),
       profitRules: FSEngine.rules,
+      priorRevenue: Object.fromEntries(priorISItems.filter(row=>priorFinancialEvidence([row])).map(row=>[row.id,Number(row.value)])),
       ppeRegister: ppeRegister.map(asset => {
         const depreciation = calculatePPEDepreciation(asset);
         return {category:asset.category,label:PPE_CATEGORIES[asset.category]?.label,acquisitionDate:asset.acquisitionDate,
@@ -4100,11 +4101,6 @@ export default function App() {
     const model = getStatutoryDraft(lang);
     return model ? renderStatutoryDraftHtml(model) : null;
   };
-  const generateProfessionalWordDoc = (lang = 'EN') => {
-    const model = getStatutoryDraft(lang);
-    return model ? renderStatutoryDraftHtml(model, 'word') : null;
-  };
-
   // Generic blob download helper - with delayed revoke for Word
   const downloadBlob = (blob, filename) => {
     const url = URL.createObjectURL(blob);
@@ -5022,16 +5018,23 @@ export default function App() {
       if (model) { setShowExportModal(false); generateManagementPackPPTX(model, lang); }
     } else previewReport(generateManagementAccountsHtml(lang));
   };
-  const exportStatutoryReport = (format, lang) => {
+  const exportStatutoryReport = async (format, lang) => {
     if (!reportsCurrent) return;
     if (format === 'xlsx') return generateExcelFS(lang);
     if (format === 'html') return exportFullFS(lang);
     if (format === 'word') {
-      const html = generateProfessionalWordDoc(lang);
-      if (!html) return;
+      const model = getStatutoryDraft(lang);
+      if (!model) return;
       const name = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_');
-      downloadBlob(new Blob([html], {type:'application/msword'}), `${name}_FS_${currentYear}_${lang}.doc`);
-      setShowExportModal(false);
+      try {
+        const { buildStatutoryWordBlob } = await import('./statutoryWord.js');
+        const blob = await buildStatutoryWordBlob(model);
+        downloadBlob(blob, `${name}_FS_${currentYear}_${lang}.docx`);
+        setShowExportModal(false);
+      } catch (error) {
+        console.error('Statutory Word export failed:', error);
+        alert('The editable Word draft could not be downloaded. Please try again.');
+      }
     } else {
       previewReport(generateFullFS(lang));
     }

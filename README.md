@@ -30,22 +30,23 @@ Click **Export** to open the **Export centre**, then choose **English** or **Bah
 | Report | Formats | Use |
 | --- | --- | --- |
 | Management accounts | Print / PDF, PowerPoint | Internal financial reporting, ageing and management commentary |
-| Statutory accounts (or Business accounts for Enterprise) | Print / PDF, Excel, Word (.doc), HTML | Review draft of the primary statements and notes for the selected basis |
+| Statutory accounts (or Business accounts for Enterprise) | Print / PDF, Excel, Word (.docx), HTML | Review draft of the primary statements and notes for the selected basis |
 | KPI | Print / PDF, Excel | Metric schedule and profit and cash-flow comparisons |
 | Dashboard | Print / PDF | Printable snapshot of the dashboard cards, charts and ratios; not the management planning schedule |
 | Tax computation | Print / PDF, Excel | Malaysian tax calculation and capital-allowance working paper |
 
-**Print / PDF** opens a preview. Use its print option, then choose **Save as PDF** in the browser print dialog.
+**Print / PDF** opens a preview. Use its print option, then choose **Save as PDF** in the browser print dialog. **Word (.docx)** downloads an editable draft; changes made in Word do not update the Ashcore ledger.
 
 ### Prepare the statutory draft
 
 1. Open **Setup → Statutory disclosure notes**, or choose **Review disclosure notes** in the statutory export group. Enter factual wording with a short supporting reference for the current entity, reporting period and framework. Add Bahasa Malaysia wording where available. Use **Explicitly assessed: none identified** only for topics actually reviewed and supported; leave unreviewed matters pending. Preparer wording and comments are not independently verified.
 2. The formal draft includes a cover, contents, four primary statements and numbered notes with line-by-line financial schedules, aligned comparative amounts where available, and separate explanatory wording. Ledger amounts remain authoritative: the note breakdown uses supporting schedule detail only where it is classified and reconciles to the posted balances. For example:
-   - **Note 5**: trade and other receivables, including deposits, prepayments, advances or related-party amounts where explicitly classified.
-   - **Note 6**: trade and other payables broken down by supported classes.
-   - **Note 11**: named bank accounts and petty cash from the posted ledger. Review any unmapped or unmatched sources rather than allocating them by guesswork.
-   - Inventory categories and detailed profit-and-loss lines are shown where supported by the closing stock records and posted accounts.
-3. Read the unresolved items before circulation. Missing, unsupported or unmatched detail is flagged rather than silently reported as nil. Add sourced comments for accounting policies, going concern, commitments, contingencies, loans, related parties and other relevant disclosures. Review comparative statements, class-level asset movements, tax-rate reconciliation, deferred tax and any OCI or other requirements that the workspace does not establish.
+   - **Trade and other receivables**: trade and other receivables, including deposits, prepayments, advances or related-party amounts where explicitly classified.
+   - **Payables and borrowings**: trade and other payables broken down by supported classes.
+   - **Cash and cash equivalents**: cash and bank components and their reconciliation to closing cash flow. Review restrictions and the cash-equivalents policy.
+   - **Excel → Working Papers** retains posted account detail, invoice ageing, debtor/creditor movements, bank-by-bank listings and the tax estimator. These are supporting schedules, not substitutes for the statutory disclosures. For MFRS, confirm the reconciled revenue categories and review contract balances, expected credit losses, contractual maturities and tax reconciliation separately.
+   - Reviewed revenue streams, material expense information and reconciled inventory classes are shown where supported. Current-period categories are not copied to the comparative year.
+3. Review unresolved disclosure topics in Setup before circulation. Pending or unsupported wording is omitted from the export, not reported as nil. A dash marks an unavailable figure. Add sourced comments for accounting policies, going concern, commitments, contingencies, loans, related parties and other relevant disclosures. Review comparative statements, class-level asset movements, tax-rate reconciliation, deferred tax and any OCI or other requirements that the workspace does not establish.
 
 A statutory export is a **draft for review**, not an audited, approved or filing-ready statement. Ashcore does not establish MFRS/IFRS or MPERS compliance or submit SSM MBRS/XBRL. Its tax working paper is an estimate for review; the app does not submit e-C or MITRS. Keep source records and obtain the appropriate accounting, tax and statutory review before issue or submission.
 

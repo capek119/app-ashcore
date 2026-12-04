@@ -7,7 +7,7 @@ export default function StatutoryDisclosureEditor({scope,workspace,verified,upda
   const values=workspace?.scope===scope ? workspace.entries : {};
   return <details id="statutory-disclosure-notes" className="sd-editor" open={open || undefined}>
     <summary><strong>Statutory disclosure notes</strong><span>{Object.keys(verified).length} / {disclosureTopics.length} topics with evidence</span></summary>
-    <p>Amounts from the ledger flow into the draft. Add factual wording and a short reference to your supporting records for this company, period and framework. Leave unreviewed items pending. The draft will not assert they are nil.</p>
+    <p>Amounts from the ledger flow into the draft. Add factual wording and a short reference to your supporting records for this company, period and framework. Pending or unsupported notes stay here and are not printed. Review which disclosures apply before issue; omission from the draft does not mean nil or not applicable.</p>
     {workspace?.scope && workspace.scope!==scope && <p className="sd-warning">Notes from a different entity, period or framework are not used. Enter new evidence for this draft.</p>}
     {['General','Balances','Other'].map(group=><section key={group} aria-label={group}>
       <h4>{group==='General'?'Basis and judgements':group==='Balances'?'Balances and policies':'Other disclosures and authorisation'}</h4>

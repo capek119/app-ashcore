@@ -148,10 +148,10 @@ test('MFRS statutory notes extract posted PPE and tax balances and attribute che
   assert.match(html,/pre-2027 periods ordinarily starts with MFRS 101 \/ IAS 1/);
   assert.match(html,/Funding under review &lt;avoid markup&gt;/);
   assert.match(html,/Commitments: Preparer reported no items after review. .*Minutes A2/);
-  assert.match(html,/Provisions and contingent liabilities or assets: Not supplied/);
+  assert.doesNotMatch(html,/Provisions and contingent liabilities or assets: Not supplied/);
   assert.match(html,/Recorded effective tax rate.*13\.00%/);
-  assert.match(html,/Authorisation process \/ supporting records: Not supplied/);
-  assert.match(html,/Evidence outstanding before issue/);
+  assert.doesNotMatch(html,/Authorisation process \/ supporting records: Not supplied/);
+  assert.doesNotMatch(html,/Evidence outstanding before issue|Missing or unsupported/);
   assert.doesNotMatch(html,/Do not emit pending text|Pending ref/);
   const bmp = renderStatutoryDraftHtml(buildStatutoryDraft({...base,lang:'BM',standard:'MFRS',result:disclosed,disclosures}));
   assert.match(bmp,/Pembiayaan sedang disemak/);
@@ -169,7 +169,10 @@ test('numbered notes and draft presentation contain no HTML table and keep missi
  const html=renderStatutoryDraftHtml(m);
  assert.doesNotMatch(html,/<table(?:\s|>)/i);
  assert.match(html,/id="contents"/);
- assert.match(html,/id="note-4"/);assert.match(html,/id="note-11"/);
+ const rendered = [...html.matchAll(/<article class="note-cluster" id="note-(\d+)">/g)].map(([,n])=>Number(n));
+ assert.deepEqual(rendered,m.notes.map((_,i)=>i+1));
+ for (const [,n] of html.matchAll(/href="#note-(\d+)"/g)) assert.ok(rendered.includes(Number(n)));
+ assert.doesNotMatch(html,/Material accounting policies and judgements|Other evidence-dependent disclosures/);
  assert.deepEqual(get(m,'profit','Other comprehensive income'),[null,null]);
  const n=buildStatutoryDraft({...base,standard:'MFRS',disclosures:{otherComprehensiveIncome:{status:'none',reference:'Signed OCI checklist'}}});
  assert.deepEqual(get(n,'profit','Other comprehensive income'),[0,null]);
@@ -191,12 +194,12 @@ test('PPE class schedule appears only when the supported register ties to postin
   {category:'OFFICE',label:'Office equipment',acquisitionDate:'2025-07-10',cost:20000,openDep:0,currentDep:2000,closeDep:2000}
  ];
  const model = buildStatutoryDraft({...base,result:given,ppeRegister});
- const breakdown = model.notes.find(n=>n.title.startsWith('4.')).schedules[0];
+ const breakdown = model.notes.find(n=>n.title.includes('PPE gross cost')).schedules[0];
  assert.equal(breakdown.title,'Office equipment');
- assert.deepEqual(breakdown.rows.map(r=>r.values),[[60000,-18000,42000],[20000,-8000,12000],[80000,-26000,54000]]);
+ assert.deepEqual(breakdown.rows.map(r=>r.values),[[60000,-18000,42000],[20000,0,20000],[0,-8000,-8000],[80000,-26000,54000]]);
  assert.match(renderStatutoryDraftHtml(model), /<h3>Office equipment<\/h3>/);
  const bad=[{...ppeRegister[0],disposed:true},ppeRegister[1]];
- assert.match(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister:bad})),/A class-level register reconciliation was not available/);
+ assert.doesNotMatch(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister:bad})),/<h3>Office equipment<\/h3>/);
 });
 
 test('statutory notes reconcile category and aged schedules without printing counterparty identifiers', () => {
@@ -223,29 +226,34 @@ test('statutory notes reconcile category and aged schedules without printing cou
   const en=renderStatutoryDraftHtml(m), word=renderStatutoryDraftHtml(m,'word');
   const bm=renderStatutoryDraftHtml(buildStatutoryDraft({...opts,lang:'BM'}));
   for(const html of [en,word]){
-    const n5=html.match(/id="note-5">([\s\S]*?)<\/article>/)[1];
+    const n5=html.match(/<h2>\d+\. Trade and other receivables<\/h2>([\s\S]*?)<\/article>/)[1];
     assert.match(n5, /2026 · RM.*2025 · RM/);
     for(const [label,current,prior] of [
       ['Trade receivables','20,000.00','18,000.00'],['Prepayments','2,000.00','—'],
       ['Deposits paid','1,500.00','—'],['Amounts due from related parties','1,500.00','—'],
       ['Other receivables and prepayments','5,000.00','4,000.00'],
       ['Total trade and other receivables','25,000.00','22,000.00'],
-      ['1–30 days past due','12,000.00','—'],['Not past due','8,000.00','—'],
-      ['Opening balance','18,000.00','—'],['Posted debits','12,000.00','—'],
-      ['Posted credits','10,000.00','—'],['Closing balance','20,000.00','—'],
     ]) assert.ok(n5.includes(label+'</span>') && new RegExp(label+'</span><span[^>]*>'+current+'</span><span[^>]*>'+prior+'</span>').test(n5),label);
     assert.match(n5, /<p[^>]*>.*Standard terms are 30 days\. Source reference: WP-AR-05/);
     for(const [label,amount] of [['Accruals','2,400.00'],['Advances received','600.00'],['Term loans','20,000.00'],
-      ['Operating bank','75,000.00'],['Cash on hand','3,000.00'],['Merchandise','20,000.00'],['Finished goods','2,000.00'],
+      ['Cash at bank as recorded','75,000.00'],['Cash on hand','3,000.00'],['Merchandise','20,000.00'],['Finished goods','2,000.00'],
       ['Equipment sales','100,000.00'],['Service revenue','24,000.00']]) assert.match(html,new RegExp(label+'</span><span[^>]*>'+amount+'</span>'));
-    assert.match(html,/href="#note-12"/);
-    assert.doesNotMatch(html,/Private customer id|bank_charges|<table(?:\s|>)/i);
+    const receivablesNo = m.notes.find(n=>n.title.includes('Trade and other receivables')).title.split('.')[0];
+    assert.match(html,new RegExp('href="#note-'+receivablesNo+'"'));
+    assert.doesNotMatch(html,/Evidence outstanding before issue|Not supplied or not supported/);
+    assert.doesNotMatch(html,/Private customer id|bank_charges|Operating bank|Trade receivables ageing|Trade payables ledger movement|Capital allowance absorbed in estimator|<table(?:\s|>)/i);
   }
   assert.match(bm,/Prabayaran<\/span><span[^>]*>2,000\.00/);
   assert.match(bm,/Deposit dibayar<\/span><span[^>]*>1,500\.00/);
   assert.match(bm,/Terma biasa ialah 30 hari/);
   assert.deepEqual(get(m,'position','Other receivables'),[5000,4000]);
-  assert.deepEqual(statutoryDraftWorkbookRows(m).at(-1).rows.find(([line])=>line==='Deposits paid'),['Deposits paid',1500,null]);
+  const sheets = statutoryDraftWorkbookRows(m);
+  assert.deepEqual(sheets.find(x=>x.name==='Notes').rows.find(([line])=>line==='Deposits paid'),['Deposits paid',1500,null]);
+  const wp=sheets.find(x=>x.name==='Working Papers').rows;
+  assert.deepEqual(wp.find(([line])=>line==='Operating bank'),['Operating bank',75000,null]);
+  assert.deepEqual(wp.find(([line])=>line==='1–30 days past due'),['1–30 days past due',12000,null]);
+  assert.deepEqual(wp.find(([line])=>line==='Posted debits'),['Posted debits',12000,null]);
+  assert.deepEqual(wp.find(([line])=>line==='Capital allowance absorbed in estimator'),['Capital allowance absorbed in estimator',-12000,null]);
 });
 
 test('mismatched or future-dated receivable details are not presented as reconciled or nil', () => {
@@ -255,8 +263,20 @@ test('mismatched or future-dated receivable details are not presented as reconci
     otherDebtors:[{type:'DEPOSIT',amount:3000}],
   }});
   const html=renderStatutoryDraftHtml(m);
-  assert.match(html,/Trade receivables ageing: no usable breakdown was supplied/);
-  assert.match(html,/the schedule totals RM 3,000\.00 and does not reconcile to the statement balance of RM 5,000\.00/);
+  assert.ok(statutoryDraftWorkbookRows(m).find(x=>x.name==='Working Papers').rows.some(([x])=>x?.includes('Trade receivables ageing: no usable breakdown was supplied')));
+  assert.ok(statutoryDraftWorkbookRows(m).find(x=>x.name==='Working Papers').rows.some(([x])=>x?.includes('the schedule totals RM 3,000.00 and does not reconcile to the statement balance of RM 5,000.00')));
+  assert.doesNotMatch(html,/the schedule totals RM 3,000/);
   assert.doesNotMatch(html,/Not past due<\/span>|Deposits paid<\/span>/);
   assert.deepEqual(get(m,'position','Other receivables'),[5000,null]);
+});
+
+
+test('revenue compares only reconciled category schedules and retains the reported total',()=>{
+  const fixture={...result,is:{...result.is,details:{SALES:100000,SERVICE_REVENUE:24000}}};
+  const profitRules={SALES:{type:'revenue'},SERVICE_REVENUE:{type:'revenue'}};
+  const opts={...base,standard:'MFRS',result:fixture,profitRules};
+  const disclosure=model=>model.notes.find(n=>n.title.includes('Revenue and material expenses')).rows.filter(r=>['Sales','Services','Total revenue'].includes(r.label)).map(r=>r.values);
+  assert.deepEqual(disclosure(buildStatutoryDraft({...opts,priorRevenue:{SALES:80000,SERVICE_REVENUE:20000}})),[[100000,80000],[24000,20000],[124000,100000]]);
+  assert.deepEqual(disclosure(buildStatutoryDraft({...opts,priorRevenue:{SALES:70000}})),[[100000,null],[24000,null],[124000,100000]]);
+  assert.deepEqual(disclosure(buildStatutoryDraft({...opts,result:{...fixture,is:{...fixture.is,details:{SALES:100000}}}})),[[124000,100000]]);
 });

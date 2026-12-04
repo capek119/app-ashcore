@@ -15,7 +15,7 @@ a{color:inherit}
 .cover p{margin:3pt 0}
 .cover-draft,.draft{font: bold 9pt Arial,sans-serif;letter-spacing:.075em;text-transform:uppercase}
 .cover-draft{margin:23pt 0 12pt!important}
-.rule{border:0;border-top:.6pt solid #6c6c6c;width:38mm;margin:14pt auto}
+.cover .cover-basis{margin-top:17pt}
 .cover-limit{font-size:10pt;max-width:95mm;margin:6pt auto!important}
 .page{break-before:page;page-break-before:always}
 .doc-head{text-align:center;margin:0 0 15pt;break-inside:avoid}
@@ -53,11 +53,12 @@ a{color:inherit}
 .notes .note-schedule .line{padding-block:1.35pt}
 .notes .note-schedule .fig{margin-left:6pt}
 .notes .note-schedule .fin-indent .label{padding-left:12pt}
-.notes .note-schedule .column-headers{font-size:9pt}
+.notes .note-schedule .column-headers{font-size:9pt;border-bottom:0;padding-bottom:0;margin-bottom:4pt}
+.notes .note-schedule .column-headers .fig{border-bottom:.5pt solid #b7b7b7;padding-bottom:2pt}
 .note-cluster{break-inside:auto}
 .assurance{margin-top:20pt}
 .assurance h2{font-size:11pt;margin:10pt 0 4pt}
-@media screen{body{padding:22px max(12px,min(3vw,23px));max-width:1000px}.page{border-top:1px solid #dfdfdf;margin-top:25pt;padding-top:23pt}.cover{min-height:64vh}.statement{max-width:100%;overflow:auto}.doc-head{margin-top:4pt}.statement.has-4{min-width:390px}}
+@media screen{body{padding:22px max(12px,min(3vw,23px));max-width:1000px}.page{margin-top:30pt;padding-top:21pt}.cover{min-height:64vh}.statement{max-width:100%;overflow:auto}.doc-head{margin-top:4pt}.statement.has-4{min-width:390px}}
 @media print{
 a{text-decoration:none}
 body{max-width:none}
@@ -121,7 +122,7 @@ export function renderFormalStatutoryPack(model, kind='html') {
       return `<article class="note-cluster"${number?` id="note-${number}"`:''}><h2>${esc(n.title)}</h2>${schedule(n.rows,n.columns,n.title)}${(n.schedules||[]).map(b=>`<h3>${esc(b.title)}</h3>${schedule(b.rows,b.columns,b.title)}`).join('')}${n.paragraphs.map(x=>paragraph(x)).join('')}${relatedStatements(number)}</article>`;
     }).join('')}</section>`;
   return `<!doctype html><html lang="${esc(model.lang)}"${word?' xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"':''}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(model.who+' · '+model.title)}</title><style>${officialStyle}${word?msStyle:''}</style></head><body>
-  <section class="cover"><p class="cover-name">${esc(model.who)}</p><p class="cover-reg">${esc(reg)}</p><h1>${esc(model.title)}</h1><p>${esc(tr('For the financial period ended ','Bagi tempoh kewangan berakhir ')+(model.endDate||model.years.current))}</p><hr class="rule"><p>${esc(model.basisLabel)}</p><p class="cover-draft">${esc(model.draft)}</p><p class="cover-limit">${esc(tr('Prepared for review from the accounting records and supporting information supplied.','Disediakan untuk semakan daripada rekod perakaunan dan maklumat sokongan yang dibekalkan.'))}</p></section>
+  <section class="cover"><p class="cover-name">${esc(model.who)}</p><p class="cover-reg">${esc(reg)}</p><h1>${esc(model.title)}</h1><p>${esc(tr('For the financial period ended ','Bagi tempoh kewangan berakhir ')+(model.endDate||model.years.current))}</p><p class="cover-basis">${esc(model.basisLabel)}</p><p class="cover-draft">${esc(model.draft)}</p><p class="cover-limit">${esc(tr('Prepared for review from the accounting records and supporting information supplied.','Disediakan untuk semakan daripada rekod perakaunan dan maklumat sokongan yang dibekalkan.'))}</p></section>
   <section class="page toc" id="contents">${pageHeading(tr('Contents','Kandungan'))}<ul>${tocRows.map(([href,label],i)=>`<li><a href="#${href}"><span class="roman">${['I','II','III','IV','V','VI'][i]||''}</span>${esc(label)}</a></li>`).join('')}</ul><p class="toc-note">${esc(tr('The note numbers alongside statement amounts link to the relevant supporting schedules and explanations.','Nombor nota di sebelah amaun penyata dipautkan kepada jadual sokongan dan penerangan yang berkaitan.'))}</p></section>
   ${model.statutoryCompany?`<section class="page assurance" id="approval-status">${pageHeading(tr('Company reporting and authorisation','Pelaporan dan kelulusan syarikat'))}
     <h2>${esc(tr('Directors’ report and statement by directors','Laporan pengarah dan penyata pengarah'))}</h2>
