@@ -40,7 +40,7 @@ Click **Export** to open the **Export centre**, then choose **English** or **Bah
 ### Prepare the statutory draft
 
 1. Open **Setup → Statutory disclosure notes**, or choose **Review disclosure notes** in the statutory export group. Enter factual wording with a short supporting reference for the current entity, reporting period and framework. Add Bahasa Malaysia wording where available. Use **Explicitly assessed: none identified** only for topics actually reviewed and supported; leave unreviewed matters pending. Preparer wording and comments are not independently verified.
-2. The formal draft includes a cover, contents, four primary statements and numbered notes with references. Ledger amounts remain authoritative: the note breakdown uses supporting schedule detail only where it is classified and reconciles to the posted balances. For example:
+2. The formal draft includes a cover, contents, four primary statements and numbered notes with line-by-line financial schedules, aligned comparative amounts where available, and separate explanatory wording. Ledger amounts remain authoritative: the note breakdown uses supporting schedule detail only where it is classified and reconciles to the posted balances. For example:
    - **Note 5**: trade and other receivables, including deposits, prepayments, advances or related-party amounts where explicitly classified.
    - **Note 6**: trade and other payables broken down by supported classes.
    - **Note 11**: named bank accounts and petty cash from the posted ledger. Review any unmapped or unmatched sources rather than allocating them by guesswork.

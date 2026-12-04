@@ -49,7 +49,11 @@ a{color:inherit}
 .notes h2{font-size:11.5pt;line-height:1.25;margin:12pt 0 5pt;break-after:avoid;page-break-after:avoid}
 .notes h3{font-size:10.5pt;margin:8pt 0 3pt;break-after:avoid}
 .notes p{font-size:10.5pt;margin:4pt 0 7pt;color:#111;orphans:2;widows:2}
-.notes .para-name{font-weight:bold}
+.notes .note-schedule{margin:5pt 0 8pt}
+.notes .note-schedule .line{padding-block:1.35pt}
+.notes .note-schedule .fig{margin-left:6pt}
+.notes .note-schedule .fin-indent .label{padding-left:12pt}
+.notes .note-schedule .column-headers{font-size:9pt}
 .note-cluster{break-inside:auto}
 .assurance{margin-top:20pt}
 .assurance h2{font-size:11pt;margin:10pt 0 4pt}
@@ -83,7 +87,6 @@ export function renderFormalStatutoryPack(model, kind='html') {
   const reg=model.companyRegNo ? tr('Registration No. ', 'No. Pendaftaran ') + model.companyRegNo : tr('Registration number not supplied','Nombor pendaftaran tidak dibekalkan');
   const notes=new Map(model.notes.map(n=>[noteNum(n.title),n]).filter(([n])=>n));
   const noteColumn=tr('Note','Nota');
-  const ar=tr('RM ','RM ');
   const msgNil=tr('A dash indicates information not supplied; nil amounts are shown as 0.00.','Tanda sengkang bermaksud maklumat tidak dibekalkan; jumlah sifar dipaparkan sebagai 0.00.');
   const relation=tr('The accompanying notes form part of these draft financial statements.','Nota yang disertakan merupakan sebahagian daripada penyata kewangan draf ini.');
   const pageHeading = (title,dateText='')=>`<header class="doc-head"><strong>${esc(model.who)}</strong><p>${esc(reg)}</p><h1>${esc(title)}</h1>${dateText?`<p>${esc(dateText)}</p>`:''}<p class="draft">${esc(model.draft)}</p></header>`;
@@ -105,44 +108,21 @@ export function renderFormalStatutoryPack(model, kind='html') {
     return `<section id="statement-${s.key}" class="page">${pageHeading(s.title,dateText)}<div class="statement has-${labels.length}" aria-label="${esc(s.title)}">${columns}${s.rows.filter(visibleRow).map(primaryRow).join('')}</div><div class="statement-foot">${[relation,...(s.footnotes||[]),msgNil].map(x=>paragraph(x)).join('')}</div></section>`;
   }).join('');
   const tocRows=[...(model.statutoryCompany?[['approval-status',tr('Company reporting and authorisation','Pelaporan dan kelulusan syarikat')]]:[]),...model.sections.map(s=>['statement-'+s.key,s.title]),['financial-notes',tr('Notes to the financial statements','Nota kepada penyata kewangan')]];
-  // Narrative figures do not depend on English/translated labels. They use the same numeric rows as the statements and spreadsheet.
-  const normalNarrative=row=> {
-    if (!row.values.some(v=>v!=null)) return '';
-    const [current,prior]=row.values;
-    const name=esc(row.label);
-    const c=current==null?tr('The current-period amount was not supplied.','Amaun tempoh semasa tidak dibekalkan.')
-      : tr('The recorded amount for the current period was ', 'Amaun direkodkan bagi tempoh semasa ialah ') + ar + money(current) + '.';
-    const p=prior==null?'':tr(' The corresponding amount was ', ' Amaun perbandingan ialah ') + ar + money(prior) + (model.years.prior?' ('+model.years.prior+')':'') + '.';
-    return `<p><strong class="para-name">${name}.</strong> ${esc(c+p)}</p>`;
-  };
-  const ppeNarrative = n => {
-    if (!n.rows?.length) return '';
-    const first=n.rows[0]?.values, close=n.rows[3]?.values;
-    const opening = first?.every(v=>typeof v==='number') ? tr('At the beginning of the period, gross cost was ', 'Pada awal tempoh, kos kasar ialah ') +
-      ar+money(first[0])+tr(', accumulated depreciation was ', ', susut nilai terkumpul ialah ')+ar+money(Math.abs(first[1]))+
-      tr(' and the carrying amount was ', ' dan amaun bawaan ialah ')+ar+money(first[2])+'.' : '';
-    const ending = close?.every(v=>typeof v==='number') ? tr(' At the end of the period, the corresponding balances were ', ' Pada akhir tempoh, baki sepadan ialah ')+
-      ar+money(close[0])+', '+ar+money(Math.abs(close[1]))+tr(' and ', ' dan ')+ar+money(close[2])+'.' : '';
-    const [cost,acc]=[1,2].map(index=>n.rows[index]?.values);
-    const movements=[cost,acc].every(set=>set?.slice(0,2).every(v=>typeof v==='number'))
-      ? tr('Cost ledger movements comprised debits of ', 'Pergerakan lejar kos terdiri daripada debit sebanyak ') + ar+money(cost[0])+
-        tr(' and credits of ', ' dan kredit sebanyak ')+ar+money(Math.abs(acc[0]))+
-        tr('. In the accumulated depreciation ledger, debits were ', '. Dalam lejar susut nilai terkumpul, debit ialah ')+ar+money(cost[1])+
-        tr(' and credits were ', ' dan kredit ialah ')+ar+money(Math.abs(acc[1]))+'.'
-      : '';
-    // Do not suppress a ledger tie-out exception.
-    const exception=n.rows[4]?.values.some(v=>typeof v==='number'&&v!==0) ? paragraph(tr('The movement does not fully reconcile to the closing ledger; review the underlying asset register.', 'Pergerakan tidak direkonsiliasi sepenuhnya kepada lejar penutup; semak daftar aset.')) : '';
-    if (!opening && !ending && !movements) return n.rows.map(row=>normalNarrative(row)).join('');
-    return paragraph(opening+ending)+paragraph(movements)+exception;
+  const yearLabels = [model.years.current+' · RM',model.years.prior ? model.years.prior+' · RM' : tr('Prior period · RM','Tempoh terdahulu · RM')];
+  const schedule = (rows=[], labels=yearLabels, label=tr('Financial disclosure schedule','Jadual pendedahan kewangan')) => {
+    const usable = rows.filter(row=>row.kind==='heading'||row.values.some(v=>v!=null));
+    if (!usable.some(row=>row.kind!=='heading')) return '';
+    const columns = `<div class="line column-headers"${wordCss.row}><span class="label"${wordCss.label}>${esc(tr('Description','Keterangan'))}</span>${labels.map(c=>`<span class="fig"${wordCss.figure}>${esc(c)}</span>`).join('')}</div>`;
+    return `<div class="statement note-schedule has-${labels.length}" aria-label="${esc(label)}">${columns}${usable.map(r=>`<div class="line fin-${r.kind||'detail'}"${wordCss.row}><span class="label"${wordCss.label}>${esc(r.label)}</span>${r.values.map(v=>`<span class="fig"${wordCss.figure}>${r.kind==='heading'?'':esc(money(v))}</span>`).join('')}</div>`).join('')}</div>`;
   };
   const notesPage=`<section id="financial-notes" class="page notes">${pageHeading(tr('Notes to the financial statements','Nota kepada penyata kewangan'),tr('For the financial period ended ','Bagi tempoh kewangan berakhir ')+(model.endDate||model.years.current))}
-    ${model.notes.map(n=>{
+    ${paragraph(msgNil)}${model.notes.map(n=>{
       const number=noteNum(n.title);
-      return `<article class="note-cluster"${number?` id="note-${number}"`:''}><h2>${esc(n.title)}</h2>${number===4?ppeNarrative(n):(n.rows||[]).map(row=>normalNarrative(row)).join('')}${n.paragraphs.map(x=>paragraph(x)).join('')}${relatedStatements(number)}</article>`;
+      return `<article class="note-cluster"${number?` id="note-${number}"`:''}><h2>${esc(n.title)}</h2>${schedule(n.rows,n.columns,n.title)}${(n.schedules||[]).map(b=>`<h3>${esc(b.title)}</h3>${schedule(b.rows,b.columns,b.title)}`).join('')}${n.paragraphs.map(x=>paragraph(x)).join('')}${relatedStatements(number)}</article>`;
     }).join('')}</section>`;
   return `<!doctype html><html lang="${esc(model.lang)}"${word?' xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"':''}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(model.who+' · '+model.title)}</title><style>${officialStyle}${word?msStyle:''}</style></head><body>
   <section class="cover"><p class="cover-name">${esc(model.who)}</p><p class="cover-reg">${esc(reg)}</p><h1>${esc(model.title)}</h1><p>${esc(tr('For the financial period ended ','Bagi tempoh kewangan berakhir ')+(model.endDate||model.years.current))}</p><hr class="rule"><p>${esc(model.basisLabel)}</p><p class="cover-draft">${esc(model.draft)}</p><p class="cover-limit">${esc(tr('Prepared for review from the accounting records and supporting information supplied.','Disediakan untuk semakan daripada rekod perakaunan dan maklumat sokongan yang dibekalkan.'))}</p></section>
-  <section class="page toc" id="contents">${pageHeading(tr('Contents','Kandungan'))}<ul>${tocRows.map(([href,label],i)=>`<li><a href="#${href}"><span class="roman">${['I','II','III','IV','V','VI'][i]||''}</span>${esc(label)}</a></li>`).join('')}</ul><p class="toc-note">${esc(tr('The note numbers alongside statement amounts link to the relevant supporting paragraphs.','Nombor nota di sebelah amaun penyata dipautkan kepada perenggan sokongan yang berkaitan.'))}</p></section>
+  <section class="page toc" id="contents">${pageHeading(tr('Contents','Kandungan'))}<ul>${tocRows.map(([href,label],i)=>`<li><a href="#${href}"><span class="roman">${['I','II','III','IV','V','VI'][i]||''}</span>${esc(label)}</a></li>`).join('')}</ul><p class="toc-note">${esc(tr('The note numbers alongside statement amounts link to the relevant supporting schedules and explanations.','Nombor nota di sebelah amaun penyata dipautkan kepada jadual sokongan dan penerangan yang berkaitan.'))}</p></section>
   ${model.statutoryCompany?`<section class="page assurance" id="approval-status">${pageHeading(tr('Company reporting and authorisation','Pelaporan dan kelulusan syarikat'))}
     <h2>${esc(tr('Directors’ report and statement by directors','Laporan pengarah dan penyata pengarah'))}</h2>
     ${paragraph(tr('Attach the company-specific directors’ report and the statement approved and signed as required by the Companies Act 2016. No Board resolution, signatures or approval date are represented by this draft.','Lampirkan laporan khusus syarikat dan penyata pengarah yang diluluskan dan ditandatangani seperti yang diperlukan oleh Akta Syarikat 2016. Draf ini tidak mewakili resolusi, tandatangan atau tarikh kelulusan lembaga.'))}

@@ -363,6 +363,13 @@ export function buildStatutoryDraft({
     OTHER:['Other facilities','Kemudahan lain'],
   });
   const rm = n => 'RM ' + asMoney(n);
+  const analyseRows = (analysis,labels) => {
+    const rank = new Map(Object.keys(labels).map((key,i)=>[key,i]));
+    return [...analysis.items].sort(([a],[b])=>((rank.get(a)??Infinity)-(rank.get(b)??Infinity))||String(a).localeCompare(String(b))).map(([key,value])=>({
+      label:Object.hasOwn(labels,key)?labels[key]:tr('Other or unclassified','Lain-lain atau tidak dikelaskan')+' ('+key+')',
+      values:[value,null],kind:'indent',
+    }));
+  };
   const describe = (label, analysis, labels, reported, extra) => {
     if (analysis.status === 'missing' && !reported) return [];
     if (analysis.status !== 'matched') {
@@ -374,8 +381,8 @@ export function buildStatutoryDraft({
         : tr('no usable breakdown was supplied; reconcile the source schedule before issue.','Tiada pecahan yang boleh digunakan; rekonsiliasi jadual sumber sebelum terbitan.'))];
     }
     if (!analysis.items.length) return [];
-    const detail = analysis.items.map(([key,value]) => (Object.hasOwn(labels,key) ? labels[key] : tr('Other or unclassified','Lain-lain atau tidak dikelaskan')+' ('+key+')') + ': ' + rm(value));
-    return [label+': '+detail.join('; ')+'. '+tr('Total: ','Jumlah: ')+rm(reported)+'.',...(extra?[extra]:[])];
+    const detail = analyseRows(analysis,labels);
+    return [{title:label,rows:[...detail,{label:tr('Total','Jumlah'),values:[num(reported),null],kind:'subtotal'}]},...(extra?[extra]:[])];
   };
   const arAge = tradeSchedule(schedules.tradeReceivables,bs.tr,period.end);
   const apAge = tradeSchedule(schedules.tradePayables,bs.tp,period.end);
@@ -393,8 +400,12 @@ export function buildStatutoryDraft({
   const netArApMovement = (account, balance, sign, label) => {
     const [open,debit,credit] = ['op','dr','cr'].map(key=>roll([account],key));
     if (open===null||debit===null||credit===null||num(balance)===null||round(sign*(open+debit-credit)-balance)!==0||![open,debit,credit,balance].some(Boolean)) return [];
-    return [label + ': '+tr('Opening balance ','Baki awal ')+rm(sign*open)+tr('; posted debits ','; debit diposkan ')+rm(debit)+
-      tr('; posted credits ','; kredit diposkan ')+rm(credit)+tr('; closing balance ','; baki akhir ')+rm(balance)+'.'];
+    return [{title:label,rows:[
+      lc('Opening balance','Baki awal',sign*open,null),
+      lc('Posted debits','Debit diposkan',debit,null),
+      lc('Posted credits','Kredit diposkan',credit,null),
+      lc('Closing balance','Baki akhir',balance,null,'subtotal'),
+    ]}];
   };
   const profitAnalysis = [
     ['revenue',is.rev,'Revenue','Hasil'],['cogs',is.cos,'Cost of sales','Kos jualan'],
@@ -405,6 +416,20 @@ export function buildStatutoryDraft({
     return describe(tr(en+' by posted account',ms+' mengikut akaun diposkan'),analyseSchedule(entries,amount,entry=>entry),
       Object.fromEntries(entries.map(([code])=>[code,profitRules[code].label||code])),amount);
   });
+  const noteComposition = (analysis, labels, en, ms, current, priorValue) => {
+    const summary = lc(en,ms,current,priorValue,analysis.status==='matched'&&analysis.items.length?'subtotal':undefined);
+    if (analysis.status!=='matched'||!analysis.items.length) return [summary];
+    return [...analyseRows(analysis,labels),summary];
+  };
+  const noteClassRows = ppeClasses?.map(group=>({title:group.label,columns:ppeCol,rows:[
+    ppeRow(tr('Opening balance','Baki awal'),group.opening,-group.openingDep),
+    ppeRow(tr('Additions and depreciation charge','Tambahan dan caj susut nilai'),group.additions,-group.depreciation),
+    ppeRow(tr('Closing balance','Baki akhir'),group.cost,-group.closeDep,'subtotal'),
+  ]}));
+  const priorTrade = shownPrior(kb(bs.py_tr),comparativeField['Trade receivables']);
+  const priorOtherAr = shownPrior(kb(bs.py_or),comparativeField['Other receivables and prepayments']);
+  const priorTradePayables = shownPrior(kb(bs.py_tp),comparativeField['Trade payables']);
+  const priorOtherAp = shownPrior(kb(bs.py_op),comparativeField['Other payables and accruals']);
   const notes = [
     { title: tr('1. Basis and approval status', '1. Asas dan status kelulusan'), paragraphs: [
       tr('Working draft only. Not approved for issue or statutory lodgement. Framework, recognition, measurement, completeness and disclosures have not been verified.', 'Draf kerja sahaja. Belum diluluskan untuk diterbitkan atau diserah simpan. Rangka kerja, pengiktirafan, pengukuran, kelengkapan dan pendedahan belum disahkan.'),
@@ -450,12 +475,7 @@ export function buildStatutoryDraft({
       ], paragraphs: [...profitAnalysis,evidence('revenueBreakdown', tr('Revenue disaggregation and contract balances', 'Pecahan hasil dan baki kontrak'))] },
     { title: tr('4. PPE gross cost and accumulated depreciation movements', '4. Pergerakan kos kasar dan susut nilai terkumpul HLP'),
       columns: ppeCol, rows: ppRows, paragraphs: [
-        ...(ppeClasses ? ppeClasses.map(group=>group.label+': '+
-          tr('Opening cost RM ','Kos awal RM ')+asMoney(group.opening)+tr('; additions RM ','; tambahan RM ')+asMoney(group.additions)+
-          tr('; closing cost RM ','; kos akhir RM ')+asMoney(group.cost)+tr('. Opening accumulated depreciation RM ','. Susut nilai terkumpul awal RM ')+asMoney(group.openingDep)+
-          tr('; charge for the period RM ','; caj bagi tempoh RM ')+asMoney(group.depreciation)+tr('; closing accumulated depreciation RM ','; susut nilai terkumpul akhir RM ')+asMoney(group.closeDep)+
-          tr('. Closing carrying amount RM ','. Amaun bawaan akhir RM ')+asMoney(group.carrying)+'.')
-          : [tr('A class-level register reconciliation was not available from the supported inputs; the aggregate posted movements below do not substitute for it.','Rekonsiliasi daftar mengikut kelas tidak tersedia daripada input yang disokong; pergerakan agregat yang diposkan bukan penggantinya.')]),
+        ...(noteClassRows || [tr('A class-level register reconciliation was not available from the supported inputs; review the aggregate posted movements shown above.','Rekonsiliasi daftar mengikut kelas tidak tersedia daripada input yang disokong; semak pergerakan agregat yang diposkan di atas.')]),
 
         tr('Movement columns use posted debits and credits only, not assumptions about purchases, depreciation, disposals or revaluation. Reconcile to the asset register for each class, separate additions, disposals and other movements, and provide comparative details as applicable.', 'Lajur pergerakan menggunakan debit dan kredit diposkan sahaja, bukan andaian mengenai pembelian, susut nilai, pelupusan atau penilaian semula. Rekonsiliasi dengan daftar aset bagi setiap kelas, asingkan tambahan, pelupusan dan pergerakan lain, dan bekalkan butiran perbandingan jika berkenaan.'),
         ...(ppOpening.some(x => x === null) ? [tr('A dash means opening or movement detail was not available from the ledger, not zero.', 'Tanda sengkang bermaksud butiran awal atau pergerakan tiada daripada lejar, bukan sifar.')] : []),
@@ -463,10 +483,11 @@ export function buildStatutoryDraft({
     { title: tr('5. Trade and other receivables','5. Penghutang perdagangan dan penghutang lain'),
       rows:[
         lc('Trade receivables', 'Penghutang perdagangan', bs.tr, kb(bs.py_tr)),
-        lc('Other receivables and prepayments', 'Penghutang lain dan prabayaran', bs.or, kb(bs.py_or)),
+        ...noteComposition(arOther,otherAr,'Other receivables and prepayments','Penghutang lain dan prabayaran',bs.or,kb(bs.py_or)),
+        lc('Total trade and other receivables','Jumlah penghutang perdagangan dan lain',total(bs.tr,bs.or),total(priorTrade,priorOtherAr),'total'),
       ], paragraphs:[
         ...describe(tr('Trade receivables ageing','Pengumuran penghutang perdagangan'),arAge,ageing,bs.tr,ageBasis),
-        ...describe(tr('Other receivables and prepayments by class','Penghutang lain dan prabayaran mengikut kelas'),arOther,otherAr,bs.or),
+        ...(arOther.status==='matched'?[]:describe(tr('Other receivables and prepayments by class','Penghutang lain dan prabayaran mengikut kelas'),arOther,otherAr,bs.or)),
         ...netArApMovement('trade_receivables',bs.tr,1,tr('Trade receivables ledger movement','Pergerakan lejar penghutang perdagangan')),
         ...netArApMovement('other_receivables',bs.or,1,tr('Other receivables ledger movement','Pergerakan lejar penghutang lain')),
         ...(priorBalance ? [classificationPrior] : []),
@@ -476,19 +497,21 @@ export function buildStatutoryDraft({
     { title: tr('6. Payables, borrowings and financial risks', '6. Pemiutang, pinjaman dan risiko kewangan'),
       rows: [
         lc('Trade payables', 'Pemiutang perdagangan', bs.tp, kb(bs.py_tp)),
-        lc('Other payables and accruals', 'Pemiutang lain dan akruan', bs.op, kb(bs.py_op)),
+        ...noteComposition(apOther,otherAp,'Other payables and accruals','Pemiutang lain dan akruan',bs.op,kb(bs.py_op)),
+        lc('Total trade and other payables','Jumlah pemiutang perdagangan dan lain',total(bs.tp,bs.op),total(priorTradePayables,priorOtherAp),'total'),
+        heading('Borrowings and indirect tax','Pinjaman dan cukai tidak langsung'),
         lc('Short-term borrowings recorded', 'Pinjaman jangka pendek direkodkan', bs.borr, kb(bs.py_loan)),
         lc('Long-term borrowings recorded', 'Pinjaman jangka panjang direkodkan', bs.ltBorr, kb(bs.py_ltLoan)),
         lc('Indirect tax balance', 'Baki cukai tidak langsung', bs.gstSst, kb(bs.py_gstSst)),
         lc('Opening borrowings as posted','Pinjaman awal seperti diposkan',openingDebt,null),
         lc('Cash drawdowns recorded','Pengeluaran tunai pinjaman direkodkan',cf.loanProceeds,null),
         lc('Cash repayments recorded','Bayaran balik tunai direkodkan',cf.loanRepayments,null),
-        lc('Closing total borrowings','Jumlah pinjaman penutup',closingDebt,kb(total(bs.py_loan,bs.py_ltLoan))),
+        lc('Closing total borrowings','Jumlah pinjaman penutup',closingDebt,kb(total(shownPrior(bs.py_loan,comparativeField['Short-term borrowings recorded']),shownPrior(bs.py_ltLoan,comparativeField['Long-term borrowings recorded']))),'subtotal'),
         ...(unallocatedDebtChange!==null&&unallocatedDebtChange!==0?[lc('Other financing movement to explain','Pergerakan pembiayaan lain untuk dijelaskan',unallocatedDebtChange,null)]:[]),
       ],
       paragraphs: [
         ...describe(tr('Trade payables ageing','Pengumuran pemiutang perdagangan'),apAge,ageing,bs.tp,tr('Ageing uses the supplied period-end schedule; verify payment cut-off and credit allocations.','Pengumuran menggunakan jadual akhir tempoh yang dibekalkan; sahkan pisah batas bayaran dan peruntukan kredit.')),
-        ...describe(tr('Other payables and accruals by class','Pemiutang lain dan akruan mengikut kelas'),apOther,otherAp,bs.op),
+        ...(apOther.status==='matched'?[]:describe(tr('Other payables and accruals by class','Pemiutang lain dan akruan mengikut kelas'),apOther,otherAp,bs.op)),
         ...netArApMovement('trade_payables',bs.tp,-1,tr('Trade payables ledger movement','Pergerakan lejar pemiutang perdagangan')),
         ...describe(tr('Short-term borrowings by facility type','Pinjaman jangka pendek mengikut jenis kemudahan'),analyseSchedule(schedules.shortTermBorrowings,bs.borr,loanBalance),loanLabels,bs.borr),
         ...describe(tr('Long-term borrowings by facility type','Pinjaman jangka panjang mengikut jenis kemudahan'),analyseSchedule(schedules.longTermBorrowings,bs.ltBorr,loanBalance),loanLabels,bs.ltBorr),
@@ -562,9 +585,9 @@ export function buildStatutoryDraft({
       tr('The closing cash flow figure is compared with cash on the statement of financial position. Review any classifications, cash restrictions and non-cash financing changes not documented in the ledger.','Amaun penutupan aliran tunai dibandingkan dengan tunai pada penyata kedudukan kewangan. Semak pengelasan, sekatan tunai dan perubahan pembiayaan bukan tunai yang tidak didokumenkan dalam lejar.'),
     ] },
     { title: tr('12. Inventories','12. Inventori'), rows:[
-      lc('Inventories','Inventori',bs.inv,kb(bs.py_inv)),
+      ...noteComposition(stock,stockLabels,'Inventories','Inventori',bs.inv,kb(bs.py_inv)),
     ], paragraphs:[
-      ...describe(tr('Inventory by class at recorded cost','Inventori mengikut kelas pada kos direkodkan'),stock,stockLabels,bs.inv),
+      ...(stock.status==='matched'?[]:describe(tr('Inventory by class at recorded cost','Inventori mengikut kelas pada kos direkodkan'),stock,stockLabels,bs.inv)),
       ...(priorBalance ? [classificationPrior] : []),
       evidence('inventoryComment',tr('Write-downs, pledges and supplementary information','Turun nilai, cagaran dan maklumat tambahan')),
       tr('The cost schedule alone does not establish net realisable value or whether stock was pledged.','Jadual kos sahaja tidak membuktikan nilai boleh direalisasi bersih atau sama ada stok dicagarkan.'),
@@ -597,7 +620,10 @@ export function buildStatutoryDraft({
           ? [tr('Prior cash-flow summary matched to prior balance sheet cash. Source entered by preparer: ', 'Ringkasan aliran tunai terdahulu dipadankan dengan tunai kunci kira-kira. Sumber dimasukkan oleh penyedia: ') + priorCash.sourceRef + '.',
             tr('Only opening/closing and net flow totals were supplied. Prior activity detail is not supplied; a dash is not zero.', 'Hanya baki awal/akhir dan jumlah aliran bersih diberikan. Butiran aktiviti terdahulu tidak diberikan; tanda sengkang bukan sifar.')]
           : [tr('Prior-period cash flow activity and opening cash are not provided. The prior closing balance is shown only if supplied from prior financial position data. Dashes mean no comparative supplied, not zero.', 'Aktiviti aliran tunai dan baki awal tempoh terdahulu tidak diberikan. Baki penutup terdahulu dipaparkan hanya jika dibekalkan daripada kedudukan kewangan terdahulu. Tanda sengkang bermaksud data perbandingan tidak diberikan, bukan sifar.') ] },
-    ], notes, notesSheet: tr('Notes', 'Nota'),
+    ], notes:notes.map(note=>({...note,
+      schedules:note.paragraphs.filter(x=>typeof x==='object'),
+      paragraphs:note.paragraphs.filter(x=>typeof x==='string'),
+    })), notesSheet: tr('Notes', 'Nota'),
   };
 }
 
@@ -616,7 +642,9 @@ export function statutoryDraftWorkbookRows(model) {
   sheets.push({
     name: model.notesSheet,
     rows: [...header(model.notesTitle), ...model.notes.flatMap(n => [
-      [n.title], ...(n.rows ? [[model.labelCol, ...(n.columns || model.columns)], ...format(n.rows)] : []), ...n.paragraphs.map(p => [p]), [],
+      [n.title], ...(n.rows ? [[model.labelCol, ...(n.columns || model.columns)], ...format(n.rows)] : []),
+      ...(n.schedules??[]).flatMap(block=>[[block.title],[model.labelCol,...(block.columns||model.columns)],...format(block.rows)]),
+      ...n.paragraphs.map(p => [p]), [],
     ])],
   });
   return sheets;

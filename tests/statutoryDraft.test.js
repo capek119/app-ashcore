@@ -182,7 +182,7 @@ test('an omitted individual prior SOFP line is not represented as nil',()=>{
  assert.deepEqual(get(m,'position','Cash and bank balances'),[78000,80000]);
 });
 
-test('PPE class narrative appears only when the supported register ties to postings',()=>{
+test('PPE class schedule appears only when the supported register ties to postings',()=>{
  const given={...result,bs:{...result.bs,ppe_cost:80000,ppe_accDep:26000},
    is:{...result.is,dep:8000},tb:[...result.tb,
    {acc:'fixed_asset',op:60000,dr:20000,cr:0,cl:80000},{acc:'accumulated_depreciation',op:-18000,dr:0,cr:8000,cl:-26000}]};
@@ -190,7 +190,11 @@ test('PPE class narrative appears only when the supported register ties to posti
   {category:'OFFICE',label:'Office equipment',acquisitionDate:'2023-01-01',cost:60000,openDep:18000,currentDep:6000,closeDep:24000},
   {category:'OFFICE',label:'Office equipment',acquisitionDate:'2025-07-10',cost:20000,openDep:0,currentDep:2000,closeDep:2000}
  ];
- assert.match(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister})),/Office equipment: Opening cost RM 60,000.00; additions RM 20,000.00; closing cost RM 80,000.00/);
+ const model = buildStatutoryDraft({...base,result:given,ppeRegister});
+ const breakdown = model.notes.find(n=>n.title.startsWith('4.')).schedules[0];
+ assert.equal(breakdown.title,'Office equipment');
+ assert.deepEqual(breakdown.rows.map(r=>r.values),[[60000,-18000,42000],[20000,-8000,12000],[80000,-26000,54000]]);
+ assert.match(renderStatutoryDraftHtml(model), /<h3>Office equipment<\/h3>/);
  const bad=[{...ppeRegister[0],disposed:true},ppeRegister[1]];
  assert.match(renderStatutoryDraftHtml(buildStatutoryDraft({...base,result:given,ppeRegister:bad})),/A class-level register reconciliation was not available/);
 });
@@ -219,22 +223,29 @@ test('statutory notes reconcile category and aged schedules without printing cou
   const en=renderStatutoryDraftHtml(m), word=renderStatutoryDraftHtml(m,'word');
   const bm=renderStatutoryDraftHtml(buildStatutoryDraft({...opts,lang:'BM'}));
   for(const html of [en,word]){
-    assert.match(html,/1–30 days past due: RM 12,000\.00; Not past due: RM 8,000\.00\. Total: RM 20,000\.00/);
-    assert.match(html,/Prepayments: RM 2,000\.00; Deposits paid: RM 1,500\.00; Amounts due from related parties: RM 1,500\.00\. Total: RM 5,000\.00/);
-    assert.match(html,/Opening balance RM 18,000\.00; posted debits RM 12,000\.00; posted credits RM 10,000\.00; closing balance RM 20,000\.00/);
-    assert.match(html,/Standard terms are 30 days\. Source reference: WP-AR-05/);
-    assert.match(html,/Accruals: RM 2,400\.00; Advances received: RM 600\.00/);
-    assert.match(html,/Term loans: RM 20,000\.00/);
-    assert.match(html,/Operating bank: RM 75,000\.00; Cash on hand: RM 3,000\.00/);
-    assert.match(html,/Merchandise: RM 20,000\.00; Finished goods: RM 2,000\.00/);
-    assert.match(html,/Equipment sales: RM 100,000\.00; Service revenue: RM 24,000\.00/);
+    const n5=html.match(/id="note-5">([\s\S]*?)<\/article>/)[1];
+    assert.match(n5, /2026 · RM.*2025 · RM/);
+    for(const [label,current,prior] of [
+      ['Trade receivables','20,000.00','18,000.00'],['Prepayments','2,000.00','—'],
+      ['Deposits paid','1,500.00','—'],['Amounts due from related parties','1,500.00','—'],
+      ['Other receivables and prepayments','5,000.00','4,000.00'],
+      ['Total trade and other receivables','25,000.00','22,000.00'],
+      ['1–30 days past due','12,000.00','—'],['Not past due','8,000.00','—'],
+      ['Opening balance','18,000.00','—'],['Posted debits','12,000.00','—'],
+      ['Posted credits','10,000.00','—'],['Closing balance','20,000.00','—'],
+    ]) assert.ok(n5.includes(label+'</span>') && new RegExp(label+'</span><span[^>]*>'+current+'</span><span[^>]*>'+prior+'</span>').test(n5),label);
+    assert.match(n5, /<p[^>]*>.*Standard terms are 30 days\. Source reference: WP-AR-05/);
+    for(const [label,amount] of [['Accruals','2,400.00'],['Advances received','600.00'],['Term loans','20,000.00'],
+      ['Operating bank','75,000.00'],['Cash on hand','3,000.00'],['Merchandise','20,000.00'],['Finished goods','2,000.00'],
+      ['Equipment sales','100,000.00'],['Service revenue','24,000.00']]) assert.match(html,new RegExp(label+'</span><span[^>]*>'+amount+'</span>'));
     assert.match(html,/href="#note-12"/);
     assert.doesNotMatch(html,/Private customer id|bank_charges|<table(?:\s|>)/i);
   }
-  assert.match(bm,/Prabayaran: RM 2,000\.00; Deposit dibayar: RM 1,500\.00/);
+  assert.match(bm,/Prabayaran<\/span><span[^>]*>2,000\.00/);
+  assert.match(bm,/Deposit dibayar<\/span><span[^>]*>1,500\.00/);
   assert.match(bm,/Terma biasa ialah 30 hari/);
   assert.deepEqual(get(m,'position','Other receivables'),[5000,4000]);
-  assert.ok(statutoryDraftWorkbookRows(m).at(-1).rows.some(([line])=>line?.includes('Deposits paid: RM 1,500.00')));
+  assert.deepEqual(statutoryDraftWorkbookRows(m).at(-1).rows.find(([line])=>line==='Deposits paid'),['Deposits paid',1500,null]);
 });
 
 test('mismatched or future-dated receivable details are not presented as reconciled or nil', () => {
@@ -246,6 +257,6 @@ test('mismatched or future-dated receivable details are not presented as reconci
   const html=renderStatutoryDraftHtml(m);
   assert.match(html,/Trade receivables ageing: no usable breakdown was supplied/);
   assert.match(html,/the schedule totals RM 3,000\.00 and does not reconcile to the statement balance of RM 5,000\.00/);
-  assert.doesNotMatch(html,/Not past due: RM 20,000|Deposits paid: RM 3,000/);
+  assert.doesNotMatch(html,/Not past due<\/span>|Deposits paid<\/span>/);
   assert.deepEqual(get(m,'position','Other receivables'),[5000,null]);
 });
