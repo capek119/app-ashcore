@@ -11,11 +11,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "ppt": "^0.0.2",
-    "pptxgenjs": "^4.0.1",
+    "pptxgenjs": "4.0.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "xlsx": "^0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
@@ -27,5 +26,10 @@
     "eslint-plugin-react-refresh": "^0.4.24",
     "globals": "^16.5.0",
     "vite": "^7.2.4"
+  },
+  "overrides": {
+    "pptxgenjs": {
+      "image-size": "2.3.0"
+    }
   }
 }

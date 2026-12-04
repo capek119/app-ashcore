@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import * as accrual from '../src/accrualPostings.js';
 
 // Run the production ledger from App.jsx without a DOM. Keep these tests on the
 // existing implementation until the engine is extracted from the React file.
@@ -15,7 +16,7 @@ const section = (start, end) => {
 const { engine, sampleTxs } = vm.runInNewContext(
   section('const FS_STRUCTURE =', '// CSV/Text Parser') +
   section('const sampleTxs =', 'export default function App()') +
-  '\n({ engine: FSEngine, sampleTxs });'
+  '\n({ engine: FSEngine, sampleTxs });', { ...accrual }
 );
 const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
 
@@ -47,9 +48,8 @@ test('sample journals reconcile with the prior balance sheet and both cash flow 
     other_payables:samplePrior.OTHER_PAYABLES, tax_payable:samplePrior.TAX_PAYABLE,
     share_capital:samplePrior.SHARE_CAPITAL, retained_profits:samplePrior.RETAINED_PROFITS
   };
-  const results = engine.process(sampleTxs, sampleOpening, null, prior, null, {
-    depreciation:18850, ppe:{cost:120000, accDepCF:46850, currentDep:18850},
-    borrowingsDrawdowns:0, borrowingsRepayments:0
+  const results = engine.process(sampleTxs, sampleOpening, null, prior, () => 17475, {
+    depreciation:18850, period:{start:'2024-01-01',end:'2024-12-31'}, inventoryCount:35000, controls:[]
   });
   assert.equal(sampleTxs.length, 31);
   assert.equal(sum(results.tb, 'cl'), 0);
@@ -70,7 +70,7 @@ test('cash flow reports gross cash movements, excludes a non-cash loan transfer 
     { entries:[{ acc:'loan', dr:200, cr:0 }, { acc:'long_term_loan', dr:0, cr:200 }] },
   ];
   const { cf, bs } = engine.genFS(engine.buildTB(jes, opening), null,
-    { bank:9000, trade_payables:0 }, null, null, [], [], opening, jes);
+    { bank:9000, trade_payables:0 }, opening, jes);
   assert.equal(cf.openingCash, 0);
   assert.equal(cf.loanProceeds, 600);
   assert.equal(cf.loanRepayments, -700);

@@ -7,6 +7,11 @@ const EMPTY_SME_REVIEW = { confirmed: false, incorporatedResident: false, groupC
 
 import { getCaBasisPeriod, nonnegativeNumber, summariseCapitalAllowance } from './capitalAllowance.js';
 import { belongsToStatement, planStatementImport } from './bankImport.js';
+import { validateSessionCollections, calculateOpenItemAgeing } from './reportControls.js';
+
+const draftReportLabel = (isEN) => isEN ? 'DRAFT — NOT APPROVED FOR ISSUE' : 'DRAF — BELUM DILULUSKAN UNTUK DITERBITKAN';
+import { documentPostings, inventoryPosting, controlDifferences, pair, moneyRound } from './accrualPostings.js';
+import { excelBankSheetToCsv, findOutOfPeriodTransactions, getReportingPeriod, parseBankPostedDate, reportingPeriodMonths } from './reportingPeriod.js';
 
 // ============================================
 // Management Account Automation — MAA V1.0
@@ -596,47 +601,17 @@ const FSEngine = {
     }
     return { date: tx.date || '', desc: tx.description || '', ref: tx.reference || '', entries, cls: cls.code, source: tx.source || 'Manual', bank: tx.bankAccount || 'Default', documentType: isCashVoucher ? 'CV' : 'BT' };
   },
-  // Generate subledger adjustment journal entries
-  createSubledgerJEs(subledgerData) {
-    const jes = [];
-    const today = new Date().toISOString().split('T')[0];
-    
-    // 1. Depreciation Entry: Dr Depreciation Expense, Cr Accumulated Depreciation
-    if (subledgerData.depreciation > 0) {
-      jes.push({
-        date: today,
-        desc: 'Depreciation for the year (from PPE Register)',
-        ref: 'SL-DEP',
-        entries: [
-          { acc: 'depreciation', dr: subledgerData.depreciation, cr: 0 },
-          { acc: 'accumulated_depreciation', dr: 0, cr: subledgerData.depreciation }
-        ],
-        cls: 'DEPRECIATION',
-        source: 'Subledger',
-        bank: 'N/A'
-      });
-    }
-    
-    // 2. Inventory Adjustment (if different from GL)
-    // This assumes inventory is tracked at cost in the subledger
-    // No JE needed if using periodic inventory - it's adjusted via opening balance
-    
-    // 3. Trade Receivables and Payables are typically adjusted via bank transactions
-    // The subledger provides detail but the GL is updated via SALES/PURCHASE entries
-    
-    return jes;
-  },
   buildTB(jes, ob = {}) {
     const accs = {};
     // BUG FIX: Object.entries(null) throws — guard with || {}
-    for (const [a, b] of Object.entries(ob || {})) accs[a] = { op: b, dr: 0, cr: 0 };
+    for (const [a, b] of Object.entries(ob || {})) accs[a] = { op: Number(b), dr: 0, cr: 0 };
     for (const je of jes) for (const e of je.entries) {
       if (!accs[e.acc]) accs[e.acc] = { op: 0, dr: 0, cr: 0 };
       accs[e.acc].dr += e.dr; accs[e.acc].cr += e.cr;
     }
-    return Object.entries(accs).map(([acc, d]) => ({ acc, op: d.op, dr: d.dr, cr: d.cr, cl: d.op + d.dr - d.cr }));
+    return Object.entries(accs).map(([acc, d]) => ({ acc, op: d.op, dr: d.dr, cr: d.cr, cl: moneyRound(d.op + d.dr - d.cr) }));
   },
-  genFS(tb, priorIS = null, priorBS = null, taxCalculator = null, subledgerData = null, priorISItems = [], priorBSItems = [], ob = {}, jes = []) {
+  genFS(tb, priorIS = null, priorBS = null, ob = {}, jes = []) {
     // Initialize IS with line items from FS_STRUCTURE
     const is = { 
       // Aggregated totals
@@ -671,11 +646,9 @@ const FSEngine = {
         if (rule.type === 'revenue' || rule.type === 'other_income') {
           // Income accounts: Credit increases, so use CR - DR (typically CR only)
           amt = r.cr - r.dr;
-          if (amt < 0) amt = 0; // Shouldn't happen but safeguard
         } else if (rule.type === 'cogs' || rule.type === 'expense' || rule.type === 'finance' || rule.type === 'other_expense') {
           // Expense accounts: Debit increases, so use DR - CR (typically DR only)
           amt = r.dr - r.cr;
-          if (amt < 0) amt = 0; // Shouldn't happen but safeguard
         } else {
           // For non-P&L items that might slip through, use absolute closing
           amt = Math.abs(r.cl);
@@ -724,7 +697,7 @@ const FSEngine = {
         bs.ppe_cost += r.cl;
       }
       else if (acc === 'accumulated_depreciation') {
-        bs.ppe_accDep += Math.abs(r.cl);
+        bs.ppe_accDep -= r.cl;
       }
       else if (acc === 'intangibles' || acc === 'intangible_assets') {
         bs.intangibles = (bs.intangibles || 0) + r.cl;
@@ -747,17 +720,21 @@ const FSEngine = {
         bs.ltBorr -= r.cl; // Preserve the liability sign across alias accounts
       }
       else if (acc === 'deferred_tax') {
-        bs.defTax = (bs.defTax || 0) + Math.abs(r.cl);
+        bs.defTax -= r.cl;
       }
       // Current Liabilities
       else if (acc === 'loan' || acc === 'short_term_loan') {
         bs.borr -= r.cl; // Offset repayments against other aliases for the same loan class
       }
       else if (acc === 'trade_payables') {
-        bs.tp += Math.abs(r.cl);
+        bs.tp -= r.cl;
       }
       else if (acc === 'other_payables') {
-        bs.op += Math.abs(r.cl);
+        bs.op -= r.cl;
+      }
+      else if (acc === 'tax_expense' || acc === 'deferred_tax_expense') {
+        is.tax += r.dr - r.cr;
+        is.details['TAX_EXPENSE'] = is.tax;
       }
       else if (acc === 'tax_payable') {
         // Tax payable: credit balance = liability, debit balance = prepaid/asset
@@ -778,107 +755,16 @@ const FSEngine = {
       }
       // Equity
       else if (acc === 'capital' || acc === 'share_capital') {
-        bs.cap += Math.abs(r.cl);
+        bs.cap -= r.cl;
       }
       else if (acc === 'retained_profits' || acc === 'retained_earnings') {
-        bs.ret += Math.abs(r.cl);
+        bs.ret -= r.cl;
       }
       // BUG FIX: Drawings have a debit balance (r.cl > 0) and must reduce equity.
       // Previously ignored, causing BS Assets > L+E by the drawings amount every period.
       else if (acc === 'drawings') {
-        bs.drawings = (bs.drawings || 0) + Math.max(0, r.cl); // debit balance = reduction of equity
+        bs.drawings = (bs.drawings || 0) + r.cl;
       }
-    }
-    
-    // If subledger data provided, use it for more accurate figures
-    // IMPORTANT: Subledgers override TB only for items that don't flow through bank transactions
-    // - PPE: Use subledger (depreciation calc is authoritative)
-    // - Inventory: Use subledger (physical count is authoritative) - only if explicitly provided
-    // - AR/AP: TB shows opening only; subledger shows actual outstanding - only if transactions don't exist
-    // - Other Receivables/Payables: Use subledger (accruals/prepayments)
-    // - Cash: NEVER override - this comes from OB + bank transactions
-    if (subledgerData) {
-      // PPE: Use subledger NBV (Cost - Accumulated Depreciation) only if subledger has PPE
-      if (subledgerData.ppe && subledgerData.ppe.cost > 0) {
-        bs.ppe_cost = subledgerData.ppe.cost;
-        bs.ppe_accDep = subledgerData.ppe.accDepCF;
-        // Depreciation expense from subledger
-        if (subledgerData.ppe.currentDep > 0) {
-          // Check if depreciation was already recorded via transactions
-          // Look for DEPRECIATION in details (from TB) 
-          const depFromTx = is.details['DEPRECIATION'] || 0;
-          
-          if (depFromTx === 0) {
-            // No depreciation from transactions, add subledger depreciation
-            is.dep = subledgerData.ppe.currentDep;
-            is.details['DEPRECIATION'] = subledgerData.ppe.currentDep;
-            is.adm += subledgerData.ppe.currentDep;
-          } else {
-            // Depreciation already exists from transactions, use that
-            is.dep = depFromTx;
-            // Don't add again - it's already in is.adm from TB processing
-          }
-        }
-      }
-      
-      // Inventory from subledger - only override if TB has no inventory from transactions
-      // (Opening inventory is in TB, subledger closing should reconcile)
-      if (subledgerData.inventory > 0 && bs.inv === 0) {
-        bs.inv = subledgerData.inventory;
-      }
-      
-      // Trade Receivables from subledger - only override if TB only has opening balance
-      if (subledgerData.receivables > 0 && bs.tr === 0) {
-        bs.tr = subledgerData.receivables;
-      }
-      
-      // Trade Payables from subledger - only override if TB only has opening balance
-      if (subledgerData.payables > 0 && bs.tp === 0) {
-        bs.tp = subledgerData.payables;
-      }
-      
-      // Other Receivables (Debtors) from subledger - accruals/prepayments usually from subledger
-      if (subledgerData.otherDebtors > 0) {
-        bs.or = subledgerData.otherDebtors;
-      }
-      
-      // Other Payables (Creditors) from subledger - accruals usually from subledger
-      if (subledgerData.otherCreditors > 0) {
-        bs.op = subledgerData.otherCreditors;
-      }
-      
-      // Short-Term Borrowings from subledger - OVERRIDE TB value if subledger has data
-      // The subledger is source of truth for loan balances
-      // Only override if user has actually entered borrowings in subledger (hasSTBorrowings flag)
-      if (subledgerData.hasSTBorrowings) {
-        bs.stBorr = subledgerData.shortTermBorrowings || 0;
-        bs.borr = subledgerData.shortTermBorrowings || 0; // Keep borr in sync
-      }
-      
-      // Long-Term Borrowings from subledger - OVERRIDE TB value if subledger has data
-      if (subledgerData.hasLTBorrowings) {
-        bs.ltBorr = subledgerData.longTermBorrowings || 0;
-      }
-      
-      // Store borrowing movements for Cash Flow Statement
-      if (subledgerData.borrowingsDrawdowns !== undefined) {
-        bs.loanDrawdowns = subledgerData.borrowingsDrawdowns;
-      }
-      if (subledgerData.borrowingsRepayments !== undefined) {
-        bs.loanRepayments = subledgerData.borrowingsRepayments;
-      }
-      
-      // Store opening balances for borrowings (for prior year comparison)
-      if (subledgerData.stBorrOpening !== undefined) {
-        bs.py_stBorr = subledgerData.stBorrOpening;
-      }
-      if (subledgerData.ltBorrOpening !== undefined) {
-        bs.py_ltBorr = subledgerData.ltBorrOpening;
-      }
-      
-      // Note: Cash & Bank is NEVER overridden from subledger
-      // BS cash = Opening Cash + Bank Transactions (from TB)
-      // Cash & Bank subledger is for RECONCILIATION purposes only
     }
     
     // Calculate PPE NBV
@@ -888,25 +774,8 @@ const FSEngine = {
     is.gp = is.rev - is.cos; 
     is.op = is.gp - is.adm; 
     is.pbt = is.op + is.oi - is.oe - is.fin; 
-    // Calculate tax using provided calculator function
-    is.tax = taxCalculator ? taxCalculator(is.pbt, is.dep || 0, is.oi || 0) : 0;
     is.np = is.pbt - is.tax;
-    
-    // Add current year tax to tax payable (this is the tax liability for the year)
-    // If there's prepaid tax, use it first before creating liability
-    if (bs.taxPrepaid && bs.taxPrepaid > 0) {
-      const netTax = is.tax - bs.taxPrepaid;
-      if (netTax > 0) {
-        bs.taxPay += netTax; // Net liability after using prepaid
-        bs.taxPrepaid = 0; // Fully utilized
-      } else {
-        bs.taxPrepaid = -netTax; // Still have prepaid remaining
-        // bs.taxPay stays as is (no additional liability)
-      }
-    } else {
-      bs.taxPay += is.tax;
-    }
-    
+
     // Balance Sheet calculations
     // Include tax prepaid as current asset if exists
     bs.totNCA = bs.ppe + bs.intangibles + bs.investments; 
@@ -1000,15 +869,24 @@ const FSEngine = {
         && (acc === 'bank' || acc.startsWith('bank_') || acc === 'cash_on_hand');
     };
     const loanAccounts = new Set(['loan', 'short_term_loan', 'long_term_loan', 'lt_loan']);
-    const cashLoanMovements = jes.reduce((cash, je) => {
-      if (!je.entries.some(line => isMoneyAccount(line.acc) && line.dr !== line.cr)) return cash;
+    const cashLinked = accounts => jes.reduce((totals, je) => {
+      const cashMovement = je.entries.filter(line => isMoneyAccount(line.acc)).reduce((m, line) => m + line.dr - line.cr, 0);
+      if (!cashMovement) return totals;
       for (const line of je.entries) {
-        if (!loanAccounts.has(line.acc.toLowerCase())) continue;
-        cash.proceeds += line.cr;
-        cash.repayments -= line.dr;
+        if (!accounts.has(line.acc.toLowerCase())) continue;
+        totals.credit += line.cr;
+        totals.debit += line.dr;
       }
-      return cash;
-    }, { proceeds: 0, repayments: 0 });
+      return totals;
+    }, { credit: 0, debit: 0 });
+    const cashLoans = cashLinked(loanAccounts);
+    const cashPPE = cashLinked(new Set(['ppe','fixed_asset']));
+    const cashInvestments = cashLinked(new Set(['investments']));
+    const cashCapital = cashLinked(new Set(['capital','share_capital']));
+    const cashTax = cashLinked(new Set(['tax_payable']));
+    const cashDrawings = cashLinked(new Set(['drawings']));
+    const cashInterestReceived = cashLinked(new Set(['interest_inc']));
+    const cashFinCosts = cashLinked(new Set(['interest_exp','bank_charges']));
     const opening = (account, comparative, sign = 1) => (
       Object.prototype.hasOwnProperty.call(ob, account)
         ? sign * (Number(ob[account]) || 0)
@@ -1025,8 +903,8 @@ const FSEngine = {
       pbt: is.pbt,
       adjustments: {
         depreciation: is.dep || 0,
-        interestExpense: is.fin || 0,
-        interestIncome: -(is.details['INTEREST_INC'] || 0), // Deduct from operating (will show in investing)
+        interestExpense: cashFinCosts.debit - cashFinCosts.credit,
+        interestIncome: -(cashInterestReceived.credit - cashInterestReceived.debit), // Deduct from operating (will show in investing)
         // Non-cash items - can be expanded
       },
       workingCapitalChanges: {
@@ -1040,47 +918,19 @@ const FSEngine = {
         tradePayables: bs.tp - opening('trade_payables', bs.py_tp, -1),
         otherPayables: bs.op - opening('other_payables', bs.py_op, -1),
       },
-      // MAA FIX-3: Derive taxPaid from TB — TAX_PAYMENT JEs debit tax_payable (Dr Tax Payable / Cr Bank),
-      //            so the DR movements on tax_payable equal actual tax paid during the year.
-      taxPaid: (() => { const r = tb.find(x => x.acc === 'tax_payable'); return r ? r.dr : 0; })(),
-      // V10.3 FIX: interestPaid must mirror the interestExpense added back to PBT,
-      //            otherwise the indirect-method cash flow overstates closing cash by
-      //            the finance costs amount (e.g. bank charges flow into is.fin and
-      //            were getting added back to PBT but never subtracted as paid).
-      //            For SMEs without accruals, interest paid equals interest expense.
-      interestPaid: is.fin || 0,
-      
-      // Investing Activities
-      // PPE: Use NBV change + depreciation to estimate purchases (since we don't have PY cost)
-      // Change in NBV = Purchases - Disposals - Depreciation
-      // Purchases = Change in NBV + Depreciation (assuming no disposals)
-      // FIX: When priorBS is null (no Prior FS entered), py_ppe defaults to 0, causing the engine to
-      // treat the full opening PPE balance as a current-year purchase. Instead, infer the opening NBV
-      // from the OB entries (fixed_asset minus accumulated_depreciation opening balances).
-      ppePurchases: (() => {
-        const obPPECost  = tb.reduce((s, r) => (r.acc === 'fixed_asset' || r.acc === 'ppe')  ? s + (r.op || 0) : s, 0);
-        const obAccDep   = tb.reduce((s, r) => r.acc === 'accumulated_depreciation' ? s + Math.abs(r.op || 0) : s, 0);
-        const openingNBV = bs.py_ppe > 0 ? bs.py_ppe : (obPPECost - obAccDep);
-        return -(Math.max(0, (bs.ppe - openingNBV) + (is.dep || 0)));
-      })(),
-      // MAA FIX-6: Populate from subledger ppeDisposalProceeds (disposal proceeds in current FY)
-      ppeDisposals: subledgerData?.ppeDisposalProceeds || 0,
-      investmentPurchases: -Math.max(0, (bs.investments || 0) - (bs.py_investments || 0)),
-      investmentDisposals: Math.max(0, (bs.py_investments || 0) - (bs.investments || 0)),
-      interestReceived: is.details['INTEREST_INC'] || 0, // Interest received shown in Investing (IFRS 18/IAS 7 Option)
-      
-      // Financing activities: gross drawdowns and repayments from cash-linked JEs.
-      loanProceeds: cashLoanMovements.proceeds,
-      loanRepayments: cashLoanMovements.repayments,
-      // BUG FIX: capitalInjection was using bs.cap - py_cap, which treats the entire
-      // opening share capital OB as a current-year injection when priorBS is null.
-      // Fix: derive from CR movements on capital accounts in the TB — OB entries have
-      // cr=0 so they are excluded; only actual current-year injections have cr > 0.
-      capitalInjection: Math.max(0, tb.filter(r => r.acc === 'capital' || r.acc === 'share_capital').reduce((s, r) => s + r.cr, 0)),
-      dividendsPaid: 0, // Dividends require explicit tracking (no bank keyword auto-maps to dividends)
-      // MAA FIX-7: Derive drawings from TB — DRAWINGS JEs debit the drawings account (Dr Drawings / Cr Bank),
-      //            so DR movements on drawings = total owner withdrawals. Show as negative (cash outflow).
-      drawingsWithdrawals: (() => { const r = tb.find(x => x.acc === 'drawings'); return r && r.dr > 0 ? -r.dr : 0; })(),
+      taxPaid: cashTax.debit - cashTax.credit,
+      interestPaid: cashFinCosts.debit - cashFinCosts.credit,
+      ppePurchases: -cashPPE.debit,
+      ppeDisposals: cashPPE.credit,
+      investmentPurchases: -cashInvestments.debit,
+      investmentDisposals: cashInvestments.credit,
+      interestReceived: cashInterestReceived.credit - cashInterestReceived.debit,
+      loanProceeds: cashLoans.credit,
+      loanRepayments: -cashLoans.debit,
+      capitalInjection: cashCapital.credit - cashCapital.debit,
+      dividendsPaid: 0,
+      drawingsWithdrawals: cashDrawings.credit - cashDrawings.debit,
+
     };
     
     // Calculate totals
@@ -1115,7 +965,7 @@ const FSEngine = {
     
     return { is, bs, cf };
   },
-  process(txs, ob = {}, priorIS = null, priorBS = null, taxCalculator = null, subledgerData = null, priorISItems = [], priorBSItems = []) {
+  process(txs, ob, priorIS, priorBS, taxCalculator, options) {
     const jes = [], susp = [];
     for (const tx of txs) { 
       // Resolve classification alias (e.g., PURCHASES -> PURCHASE)
@@ -1123,43 +973,81 @@ const FSEngine = {
       const canonicalCode = rawClassification ? (CLASS_ALIAS[rawClassification] || rawClassification) : null;
       
       // Use manual classification if available, otherwise auto-classify
-      const c = canonicalCode 
+      let c = canonicalCode 
         ? { code: canonicalCode, type: this.rules[canonicalCode]?.type || 'suspense' }
         : this.classify(tx.description); 
       
+      if (options.sole && c.code === 'TAX_PAYMENT') c = { code: 'DRAWINGS', type: 'drawings' };
       // Create JE with resolved classification
       const txResolved = { ...tx, classification: c.code };
       jes.push(this.createJE(txResolved, c)); 
-      if (c.code === 'SUSPENSE') susp.push(tx); 
+      if (c.type === 'suspense') susp.push(tx); 
     }
     
-    // Add subledger adjustment JEs (e.g., depreciation)
-    if (subledgerData) {
-      const slJEs = this.createSubledgerJEs(subledgerData);
-      jes.push(...slJEs);
+    const { entries, issues } = documentPostings(options);
+    jes.push(...entries);
+    let tb = this.buildTB(jes, ob);
+    const inventory = inventoryPosting(tb, options.inventoryCount, options.period);
+    if (inventory.issue) issues.push(inventory.issue);
+    if (inventory.entry) jes.push(inventory.entry);
+    if (options.depreciation > 0) {
+      if (tb.some(row => row.acc === 'depreciation' && (row.dr || row.cr))) {
+        issues.push('Depreciation is entered in both a posted journal and the asset register. Resolve the duplicate.');
+      } else {
+        jes.push(pair({ date: options.period.end, ref: 'SL-DEP:close', desc: 'Period depreciation from PPE register',
+          debit: 'depreciation', credit: 'accumulated_depreciation', amount: moneyRound(options.depreciation), source: 'Subledger' }));
+      }
     }
-    
-    const tb = this.buildTB(jes, ob);
-    const fs = this.genFS(tb, priorIS, priorBS, taxCalculator, subledgerData, priorISItems, priorBSItems, ob, jes);
-    return { jes, tb, is: fs.is, bs: fs.bs, cf: fs.cf, susp };
+    tb = this.buildTB(jes, ob);
+    const pretax = this.genFS(tb, priorIS, priorBS, ob, jes);
+    const provision = options.sole ? 0 : moneyRound(taxCalculator(pretax.is.pbt, pretax.is.dep, pretax.is.oi));
+    if (!Number.isFinite(provision) || provision < 0) issues.push('Current tax provision is invalid.');
+    else if (provision > 0) {
+      jes.push(pair({ date: options.period.end, ref: 'SL-TAX:close', desc: 'Estimated corporate current tax provision',
+        debit: 'tax_expense', credit: 'tax_payable', amount: provision, source: 'Tax computation' }));
+    }
+    tb = this.buildTB(jes, ob);
+    const fs = this.genFS(tb, priorIS, priorBS, ob, jes);
+    const controlIssues = controlDifferences(tb, options.controls);
+    for (const row of tb) {
+      if ((['trade_payables', 'other_payables'].includes(row.acc) && row.cl > 0) ||
+          (['trade_receivables', 'other_receivables'].includes(row.acc) && row.cl < 0)) {
+        issues.push(`Abnormal balance in ${row.acc}: review unallocated settlements or reclassifications.`);
+      }
+      if (row.acc === 'transfer_suspense' && row.cl) issues.push('Unmatched transfers must be cleared.');
+    }
+    return { jes, tb, is: fs.is, bs: fs.bs, cf: fs.cf, susp, postingIssues: issues, controlIssues };
+
   }
+};
+
+const postingAccounts = Object.fromEntries(Object.entries(FSEngine.rules)
+  .filter(([, rule]) => ['revenue','cogs','expense','other_income','other_expense','finance'].includes(rule.type))
+  .map(([code, rule]) => [code.toLowerCase(), rule.label || code.replaceAll('_',' ')]));
+const journalAccounts = {
+  ...postingAccounts,
+  trade_receivables: 'Trade receivables', trade_payables: 'Trade payables',
+  other_receivables: 'Other receivables / prepayments', other_payables: 'Other payables / accruals / deferrals',
+  fixed_asset: 'PPE cost', accumulated_depreciation: 'Accumulated depreciation',
+  short_term_loan: 'Short-term borrowings', long_term_loan: 'Long-term borrowings'
+};
+const invoiceAccounts = {
+  AR: new Set(Object.keys(postingAccounts).filter(code => FSEngine.rules[code.toUpperCase()].type === 'revenue')),
+  AP: new Set(Object.keys(postingAccounts).filter(code => ['cogs','expense','finance','other_expense'].includes(FSEngine.rules[code.toUpperCase()].type) && code !== 'depreciation'))
 };
 
 // CSV/Text Parser - fyYear is the financial year for date parsing
 // parseCSVText returns { transactions: [], openingBalance: number|null }
 // openingBalance is extracted from Balance B/F or Opening Balance lines when found.
 // The calling upload handler uses openingBalance to auto-populate OB for the first FY month.
-const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
+const parseCSVText = (text, fileName, bankAccount, month, period) => {
   // V10.1 - Fixed double-counting issue
-  const lines = text.split('\n').filter(l => l.trim());
+  const lines = text.split('\n');
   const transactions = [];
+  const invalidDateRows = [];
 
   // Detected opening balance from B/F / Opening Balance line in the statement
   let detectedOpeningBalance = null;
-
-  // Month name to number mapping
-  const monthMap = { 'jan': '01', 'feb': '02', 'mar': '03', 'apr': '04', 'may': '05', 'jun': '06',
-                     'jul': '07', 'aug': '08', 'sep': '09', 'oct': '10', 'nov': '11', 'dec': '12' };
 
   // ── B/F detection patterns ───────────────────────────────────────────────────
   // Matches lines that represent the opening balance carried forward, regardless
@@ -1211,9 +1099,6 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
     /^tarikh,.*penerangan/i, // Malay header
   ];
   
-  // Use provided FY year or fall back to current year
-  const yearForParsing = fyYear || new Date().getFullYear();
-  
   // Simple CSV parser that handles quoted fields
   const parseCSVLine = (line) => {
     const cells = [];
@@ -1238,6 +1123,7 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
   // V10: Detect column structure from header row
   let dateCol = 0, descCol = 1, debitCol = 2, creditCol = 3, amountCol = -1;
   let headerDetected = false;
+  let dateColumnPriority = -1;
   
   // First pass: try to detect header row and column positions
   for (let i = 0; i < Math.min(5, lines.length); i++) {
@@ -1246,8 +1132,13 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
       const cells = line.includes(',') ? parseCSVLine(line) : line.split(/\t/).map(c => c.trim());
       cells.forEach((cell, idx) => {
         const c = cell.toLowerCase();
-        if (c.includes('date') || c.includes('tarikh')) dateCol = idx;
-        if (c.includes('description') || c.includes('penerangan') || c.includes('transaction') || c.includes('particulars')) descCol = idx;
+        if (c.includes('date') || c.includes('tarikh')) {
+          const priority = /post(?:ed|ing)?|tarikh pos/.test(c) ? 3 :
+            /transaction|urus niaga/.test(c) ? 2 : /value|nilai/.test(c) ? 0 : 1;
+          if (priority > dateColumnPriority) { dateCol = idx; dateColumnPriority = priority; }
+        } else if (c.includes('description') || c.includes('penerangan') || c.includes('transaction') || c.includes('particulars')) {
+          descCol = idx;
+        }
         if (c.includes('debit') || c.includes('withdrawal') || c.includes('pengeluaran')) debitCol = idx;
         if (c.includes('credit') || c.includes('deposit') || c.includes('masuk')) creditCol = idx;
         if (c.includes('amount') || c.includes('jumlah') || c.includes('amaun')) amountCol = idx;
@@ -1312,57 +1203,8 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
     if (firstCellLower.includes('date') || firstCellLower.includes('tarikh') || 
         firstCellLower.includes('transaction') || firstCellLower === 'no') continue;
     
-    // Try to parse date from date column
-    let date = null;
-    const dateCell = (cells[dateCol] || '').trim();
-    
-    // Try DD/MM format (e.g., 01/04, 31/03) - no year
-    const ddmmMatch = dateCell.match(/^(\d{1,2})[\/\-](\d{1,2})$/);
-    if (ddmmMatch) {
-      const day = ddmmMatch[1].padStart(2, '0');
-      const mon = ddmmMatch[2].padStart(2, '0');
-      date = `${yearForParsing}-${mon}-${day}`;
-    }
-    
-    // Try DD-Mon format (e.g., 01-Apr, 01 Apr, 01Apr)
-    if (!date) {
-      const ddMonMatch = dateCell.match(/^(\d{1,2})[\/\-\.\s]?([A-Za-z]{3})/i);
-      if (ddMonMatch) {
-        const day = ddMonMatch[1].padStart(2, '0');
-        const monthStr = ddMonMatch[2].toLowerCase();
-        const monthNum = monthMap[monthStr];
-        if (monthNum) {
-          date = `${yearForParsing}-${monthNum}-${day}`;
-        }
-      }
-    }
-    
-    // Try DD/MM/YYYY or DD-MM-YY or DD.MM.YYYY format
-    if (!date) {
-      const ddmmyyMatch = dateCell.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
-      if (ddmmyyMatch) {
-        const day = ddmmyyMatch[1].padStart(2, '0');
-        const mon = ddmmyyMatch[2].padStart(2, '0');
-        let year = ddmmyyMatch[3];
-        if (year.length === 2) year = parseInt(year) > 50 ? '19' + year : '20' + year;
-        date = `${year}-${mon}-${day}`;
-      }
-    }
-    
-    // Try YYYY-MM-DD format
-    if (!date) {
-      const yyyymmddMatch = dateCell.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
-      if (yyyymmddMatch) {
-        date = `${yyyymmddMatch[1]}-${yyyymmddMatch[2].padStart(2, '0')}-${yyyymmddMatch[3].padStart(2, '0')}`;
-      }
-    }
-    
-    // V10.1 FIX: Skip rows without a valid date
-    // This prevents picking up totals rows like ",,91924.20,99253.10," which have no date
-    if (!date) {
-      continue;
-    }
-    
+    const date = parseBankPostedDate(cells[dateCol], period);
+
     // Get description from description column
     let desc = '';
     if (cells.length > descCol) {
@@ -1454,6 +1296,14 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
       desc = debit > 0 ? 'Bank Withdrawal' : 'Bank Deposit';
     }
     
+    if (!date) {
+      // Totals without a posted date are not transactions.
+      if (!/^(?:(?:grand\s+)?total|jumlah|subtotal|closing\s+balance|baki\s+penutup)(?:\s|$)/i.test(desc)) {
+        invalidDateRows.push(i + 1);
+      }
+      continue;
+    }
+
     // Calculate net amount (credit positive, debit negative)
     const amount = credit > 0 ? credit : -debit;
     
@@ -1479,7 +1329,7 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
 
   // Return transactions AND the detected opening balance (null if not found in statement).
   // The upload handler uses openingBalance to auto-set OB for the first FY month.
-  return { transactions, openingBalance: detectedOpeningBalance };
+  return { transactions, openingBalance: detectedOpeningBalance, invalidDateRows };
 };
 
 const fmt = (n) => new Intl.NumberFormat('en-MY', { style: 'currency', currency: 'MYR' }).format(n || 0);
@@ -1627,62 +1477,11 @@ export default function App() {
     confirmed: smeReview.confirmed && String(smeReview.assessmentYear) === String(currentYear),
   });
 
-  // ========== V10: Dynamic Reporting Period Months ==========
-  // Generate months array based on reporting period (for non-standard periods)
-  const getReportingPeriodMonths = () => {
-    // If new company with custom period
-    if (isNewCompany && reportingPeriodStart && reportingPeriodEnd) {
-      const months = [];
-      const start = new Date(reportingPeriodStart);
-      const end = new Date(reportingPeriodEnd);
-      
-      // Validate dates
-      if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
-        return [];
-      }
-      
-      let current = new Date(start.getFullYear(), start.getMonth(), 1);
-      const endMonth = new Date(end.getFullYear(), end.getMonth(), 1);
-      
-      while (current <= endMonth) {
-        const yyyy = current.getFullYear();
-        const mm = String(current.getMonth() + 1).padStart(2, '0');
-        const monthName = current.toLocaleString('en-US', { month: 'short' });
-        months.push({
-          key: `${yyyy}-${mm}`,
-          label: `${monthName} ${yyyy}`,
-          year: yyyy,
-          month: current.getMonth() + 1
-        });
-        current.setMonth(current.getMonth() + 1);
-      }
-      
-      return months;
-    }
-    
-    // Standard 12-month period (Jan-Dec of current year)
-    const year = parseInt(currentYear) || new Date().getFullYear();
-    const fyeMonth = parseInt(financialYearEnd) || 12;
-    
-    // Calculate start month based on FYE
-    const months = [];
-    for (let i = 0; i < 12; i++) {
-      const monthIndex = (fyeMonth + i) % 12; // 0-11
-      const yearOffset = fyeMonth + i >= 12 ? 0 : -1;
-      const yyyy = year + yearOffset;
-      const mm = String(monthIndex + 1).padStart(2, '0');
-      const monthName = new Date(yyyy, monthIndex, 1).toLocaleString('en-US', { month: 'short' });
-      months.push({
-        key: `${yyyy}-${mm}`,
-        label: `${monthName} ${yyyy}`,
-        year: yyyy,
-        month: monthIndex + 1
-      });
-    }
-    
-    return months;
-  };
-  
+  // Use the same date-only reporting period for setup, statements and imports.
+  const getReportingPeriodMonths = () => reportingPeriodMonths(getReportingPeriod({
+    currentYear, financialYearEnd, isNewCompany, reportingPeriodStart, reportingPeriodEnd,
+  }));
+
   // V10: Get total months in reporting period
   const getTotalPeriodMonths = () => {
     const months = getReportingPeriodMonths();
@@ -1718,6 +1517,8 @@ export default function App() {
   
   // Adjustment Log - Track changes between snapshots
   const [adjustmentLog, setAdjustmentLog] = useState([]);
+  const [manualJournals, setManualJournals] = useState([]);
+  const [journalForm, setJournalForm] = useState({ date: '', ref: '', desc: '', amount: '', debit: '', credit: '' });
   const [adjustmentForm, setAdjustmentForm] = useState({
     periodLabel: '',
     type: 'Correction',
@@ -2326,6 +2127,14 @@ export default function App() {
   const [newBank, setNewBank] = useState({ name: '', accNo: '' });
   const [selectedBank, setSelectedBank] = useState('');
   const [selectedMonth, setSelectedMonth] = useState('Jan');
+  const bankReportingPeriod = getReportingPeriod({
+    currentYear, financialYearEnd, isNewCompany, reportingPeriodStart, reportingPeriodEnd,
+  });
+  const bankUploadMonths = [...new Set(reportingPeriodMonths(bankReportingPeriod).map(item => item.name))];
+  const bankUploadMonthLabel = month => reportingPeriodMonths(bankReportingPeriod)
+    .filter(item => item.name === month).map(item => item.label).join(' / ');
+  const activeStatementMonth = bankUploadMonths.includes(selectedMonth) ? selectedMonth : bankUploadMonths[0] || '';
+
   
   // Bank Statements tracking (bank -> month -> { file, txCount, uploaded })
   const [bankStatements, setBankStatements] = useState({});
@@ -2679,13 +2488,23 @@ export default function App() {
       };
     }
     
-    const depreciableAmount = cost - residual;
-    const annualDep = depreciableAmount / usefulLife; // Straight-line
+    const depreciableAmount = Math.max(0, cost - residual);
+    const annualDep = depreciableAmount / usefulLife;
+    // Book policy: straight-line by calendar month, including the month first in use.
+    const serviceDate = asset.bookInServiceDate || asset.acquisitionDate || '';
+    const monthIndex = date => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7));
+    const serviceMonth = serviceDate ? monthIndex(serviceDate) : null;
+    const start = bankReportingPeriod?.start;
+    const end = bankReportingPeriod?.end;
+    const months = start && end && serviceDate <= end && Number.isFinite(serviceMonth)
+      ? Math.max(0, monthIndex(end) - Math.max(monthIndex(start), serviceMonth) + 1)
+      : 0;
+    const periodDep = annualDep * months / 12;
     
     // Current year depreciation (capped so total acc dep doesn't exceed depreciable amount)
     const maxAccDep = depreciableAmount;
     const remainingDep = Math.max(0, maxAccDep - accDepBF);
-    const currentDep = Math.min(annualDep, remainingDep);
+    const currentDep = moneyRound(Math.min(periodDep, remainingDep));
     
     const accDepCF = accDepBF + currentDep; // Accumulated depreciation carried forward
     const nbv = cost - accDepCF;
@@ -3098,7 +2917,7 @@ export default function App() {
       // MAA FIX-6: PPE disposal proceeds for CF Investing
       ppeDisposalProceeds: ppeDisposalProceeds,
     };
-  }, [ppeRegister, inventoryLedger, tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger, shortTermBorrowings, longTermBorrowings, banks, txs, cashTxs, ob, currentYear]);
+  }, [bankReportingPeriod?.start, bankReportingPeriod?.end, ppeRegister, inventoryLedger, tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger, shortTermBorrowings, longTermBorrowings, banks, txs, cashTxs, ob, currentYear]);
   
   // Add new line item
   // Add new line item with specific type
@@ -3516,10 +3335,18 @@ export default function App() {
   const openStatementScope = () => ({
     bankId: selectedBank,
     bankName: banks.find(b => b.id === selectedBank)?.name || selectedBank,
-    month: selectedMonth,
+    month: activeStatementMonth,
   });
 
   const applyBankImport = ({ parsed, fileName, scope, transactions, statement }) => {
+    const invalid = findOutOfPeriodTransactions(parsed.transactions, bankReportingPeriod);
+    if (parsed.invalidDateRows.length || invalid.length) {
+      const notes = [];
+      if (parsed.invalidDateRows.length) notes.push(`invalid or ambiguous posted date on rows ${parsed.invalidDateRows.slice(0, 5).join(', ')}`);
+      if (invalid.length) notes.push(`posted date outside reporting period ${bankReportingPeriod.start} to ${bankReportingPeriod.end}: ${[...new Set(invalid.map(tx => tx.date))].slice(0, 5).join(', ')}`);
+      setLogs(prev => [...prev, { t: 'err', m: `✗ ${fileName}: no transactions added; ${notes.join('; ')}. Correct the source or the reporting period and retry.` }]);
+      return { status: 'invalid-date' };
+    }
     const plan = planStatementImport({
       transactions, statement, scope, rows: parsed.transactions, file: fileName,
     });
@@ -3561,7 +3388,7 @@ export default function App() {
   const handleFileUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!files.length || !selectedBank || bankImportLock.current) return;
+    if (!files.length || !selectedBank || !activeStatementMonth || bankImportLock.current) return;
     bankImportLock.current = true;
     setBusy(true);
     const scope = openStatementScope();
@@ -3589,12 +3416,12 @@ export default function App() {
             const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
             const worksheet = workbook.Sheets[workbook.SheetNames[0]];
             if (!worksheet) throw new Error('No worksheet found');
-            content = XLSX.utils.sheet_to_csv(worksheet, { dateNF: 'dd/mm/yyyy' });
+            content = excelBankSheetToCsv(XLSX, worksheet);
           } else {
             content = await file.text();
           }
 
-          const parsed = parseCSVText(content, file.name, scope.bankName, scope.month, currentYear);
+          const parsed = parseCSVText(content, file.name, scope.bankName, scope.month, bankReportingPeriod);
           const plan = applyBankImport({ parsed, fileName: file.name, scope, transactions, statement });
           // React batches state updates; make accepted files visible to the next
           // file in a single upload without relying on a render in between.
@@ -3613,10 +3440,10 @@ export default function App() {
   };
 
   const parsePastedText = () => {
-    if (!pdfText.trim() || !selectedBank || bankImportLock.current) return;
+    if (!pdfText.trim() || !selectedBank || !activeStatementMonth || bankImportLock.current) return;
     const scope = openStatementScope();
     const fileName = 'Pasted PDF text';
-    const parsed = parseCSVText(pdfText, fileName, scope.bankName, scope.month, currentYear);
+    const parsed = parseCSVText(pdfText, fileName, scope.bankName, scope.month, bankReportingPeriod);
     const plan = applyBankImport({
       parsed, fileName, scope, transactions: txs, statement: bankStatements[scope.bankId]?.[scope.month],
     });
@@ -4327,20 +4154,41 @@ export default function App() {
   };
 
   const reportInputKey = React.useMemo(() => JSON.stringify([
-    txs, cashTxs, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
+    txs, cashTxs, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
     tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger,
     shortTermBorrowings, longTermBorrowings, caScheduleItems, caRatesConfig, effectiveTaxYear,
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
     companyType, companyName, companyRegNo, accountingStandard, priorFSYear, taxSettings, smeQualified, enterpriseTaxProfile
-  ]), [txs, cashTxs, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
+  ]), [txs, cashTxs, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
     tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger,
     shortTermBorrowings, longTermBorrowings, caScheduleItems, caRatesConfig, effectiveTaxYear,
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
     companyType, companyName, companyRegNo, accountingStandard, priorFSYear, taxSettings, smeQualified, enterpriseTaxProfile]);
   const [generatedFrom, setGeneratedFrom] = useState(null);
   const reportsCurrent = !!res && generatedFrom === reportInputKey;
+  const hasLedgerInput = !!(txs.length || cashTxs.length || manualJournals.length ||
+    tradeReceivables.some(row => row.postingAccount) || tradePayables.some(row => row.postingAccount) ||
+    ppeRegister.length || inventoryLedger.length);
+  React.useEffect(() => {
+    if (!reportsCurrent) setShowExportModal(false);
+  }, [reportsCurrent]);
 
   const run = () => {
+    const period = bankReportingPeriod;
+    const allTxs = [...txs, ...cashTxs];
+    if (!period) {
+      alert('Set a valid reporting period before generating financial statements.');
+      return;
+    }
+    const outside = findOutOfPeriodTransactions(allTxs, period);
+    if (outside.length) {
+      alert(`Generation blocked: ${outside.length} bank or cash transactions have invalid or out-of-period dates (${period.start} to ${period.end}). Review: ${outside.slice(0, 6).map(tx => tx.date || 'missing date').join(', ')}.`);
+      return;
+    }
+    if (allTxs.some(tx => !Number.isFinite(Number(tx.amount)))) {
+      alert('Generation blocked: check invalid transaction amounts.');
+      return;
+    }
     setBusy(true);
     setTimeout(() => {
       const priorISData = {
@@ -4374,35 +4222,43 @@ export default function App() {
         retained_profits: parseFloat(priorBS.retained_profits) || 0,
         reserves: parseFloat(priorBS.reserves) || 0,
       };
-      // Pass subledger data for proper integration
-      const subledgerData = {
-        ppe: subledgerTotals.ppe,
-        inventory: subledgerTotals.inventory,
-        receivables: subledgerTotals.receivables,
-        payables: subledgerTotals.payables,
-        otherDebtors: subledgerTotals.otherDebtors,
-        otherCreditors: subledgerTotals.otherCreditors,
-        cashBank: subledgerTotals.cashBank,
-        depreciation: subledgerTotals.ppe.currentDep,
-        // Borrowings data
-        shortTermBorrowings: subledgerTotals.shortTermBorrowings,
-        longTermBorrowings: subledgerTotals.longTermBorrowings,
-        hasSTBorrowings: subledgerTotals.hasSTBorrowings,
-        hasLTBorrowings: subledgerTotals.hasLTBorrowings,
-        borrowingsDrawdowns: subledgerTotals.borrowingsDrawdowns,
-        borrowingsRepayments: subledgerTotals.borrowingsRepayments,
-        stBorrOpening: subledgerTotals.stBorrOpening,
-        ltBorrOpening: subledgerTotals.ltBorrOpening,
-        // MAA FIX-6: PPE disposal proceeds (cash inflow from asset sales in CF Investing)
-        ppeDisposalProceeds: subledgerTotals.ppeDisposalProceeds || 0,
-      };
-      
-      // Generate base FS - combine bank transactions with cash vouchers
-      const allTxs = [...txs, ...cashTxs];
+      const control = (label, accounts, expected, sign = 1) => ({ label, accounts, expected, sign });
+      const controls = [
+        control('Trade receivables', ['trade_receivables'], subledgerTotals.receivables),
+        control('Trade payables', ['trade_payables'], subledgerTotals.payables, -1),
+        control('Other receivables', ['other_receivables'], subledgerTotals.otherDebtors),
+        control('Other payables', ['other_payables'], subledgerTotals.otherCreditors, -1),
+        control('PPE at cost', ['fixed_asset','ppe'], subledgerTotals.ppe.cost),
+        control('Accumulated depreciation', ['accumulated_depreciation'], subledgerTotals.ppe.accDepCF, -1),
+      ];
+      if (inventoryLedger.length) controls.push(control('Inventory at cost', ['inventory'], subledgerTotals.inventory));
+      if (subledgerTotals.hasSTBorrowings) controls.push(control('Short-term debt', ['loan','short_term_loan'], subledgerTotals.shortTermBorrowings, -1));
+      if (subledgerTotals.hasLTBorrowings) controls.push(control('Long-term debt', ['long_term_loan','lt_loan'], subledgerTotals.longTermBorrowings, -1));
+      for (const bank of subledgerTotals.bankBalances) {
+        if (bank.ledgerClosing !== null) controls.push(control(`Bank: ${bank.bankName}`,
+          [`bank_${bank.bankName.toLowerCase().replace(/\s+/g, '_')}`], bank.ledgerClosing));
+      }
       const fsResult = FSEngine.process(allTxs, ob, priorISData, priorBSData,
-        (profit, dep, oi) => calculateTaxDetailed(profit, dep, oi).recognizedTaxExpense,
-        subledgerData, priorISItems, priorBSItems);
-      
+        (profit, dep, oi) => calculateTaxDetailed(profit, dep, oi).recognizedTaxExpense, {
+          period, sole: companyType === 'ENTERPRISE', controls,
+          depreciation: subledgerTotals.ppe.currentDep,
+          inventoryCount: inventoryLedger.length ? subledgerTotals.inventory : null,
+          receivables: tradeReceivables, payables: tradePayables, journals: manualJournals,
+          invoiceAccounts, journalAccounts: new Set(Object.keys(journalAccounts))
+        });
+      if (ppeRegister.some(row => Number(row.cost) > 0 && validatePpeAsset(row).length)) {
+        fsResult.postingIssues.push('Review missing or invalid dates on the PPE register.');
+      }
+      if (ppeRegister.some(row => row.disposed && (!row.disposalDate || row.disposalDate <= period.end))) {
+        fsResult.postingIssues.push('PPE disposals need a reviewed disposal journal and cash-flow treatment; this register does not post disposals automatically.');
+      }
+      if (inventoryLedger.some(row => !Number.isFinite(Number(row.qty)) || !Number.isFinite(Number(row.unitCost)) || Number(row.qty) < 0 || Number(row.unitCost) < 0 || row.qty === '' || row.unitCost === '')) {
+        fsResult.postingIssues.push('Review incomplete or negative closing stock count rows.');
+      }
+      if (!inventoryLedger.length && (Number(ob.inventory) || fsResult.tb.some(row => row.acc === 'purchase' && (row.dr || row.cr)))) {
+        fsResult.postingIssues.push('Stock purchases or opening stock exist but no closing count has been entered. Enter a zero-quantity stock line if fully depleted.');
+      }
+
       // Add tax computation details to result
       const taxDetail = calculateTaxDetailed(fsResult.is.pbt, fsResult.is.dep || 0, fsResult.is.oi || 0);
       fsResult.taxComputation = {
@@ -4447,7 +4303,7 @@ export default function App() {
       // Labels based on language
       const isEN = lang === 'EN';
       const L = {
-        title: isEN ? 'FINANCIAL STATEMENTS' : 'PENYATA KEWANGAN',
+        title: isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN',
         forYear: isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR',
         asAt: isEN ? 'AS AT' : 'PADA',
         regNo: isEN ? 'Registration No.' : 'No. Pendaftaran',
@@ -4494,7 +4350,7 @@ export default function App() {
         balanceAt: isEN ? 'Balance at' : 'Baki pada',
         total: isEN ? 'Total' : 'Jumlah',
         notesIntegral: isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang disertakan merupakan sebahagian daripada penyata kewangan ini.',
-        incMalaysia: isEN ? 'Incorporated in Malaysia' : 'Diperbadankan di Malaysia',
+        incMalaysia: isEN ? 'Incorporation to be verified' : 'Pemerbadanan untuk disahkan',
         page: isEN ? 'Page' : 'Muka Surat',
       };
       
@@ -4735,15 +4591,13 @@ export default function App() {
 
 // Note 1 - Corporate Information
 '<div class="section-title">1. ' + (isEN ? 'GENERAL INFORMATION' : 'MAKLUMAT AM') + '</div>' +
-'<p class="note-text">' + coName + (isEN ? ' is a ' + coType.toLowerCase() + ', incorporated and domiciled in Malaysia.' : ' adalah sebuah ' + coType.toLowerCase() + ', diperbadankan dan bermastautin di Malaysia.') + '</p>' +
-'<p class="note-text">' + (isEN ? 'The registered office of the Company is located in Malaysia.' : 'Pejabat berdaftar Syarikat terletak di Malaysia.') + '</p>' +
-'<p class="note-text">' + (isEN ? 'The principal activities of the Company are ' : 'Aktiviti utama Syarikat adalah ') + (isEN ? 'general trading and provision of services.' : 'perdagangan am dan penyediaan perkhidmatan.') + '</p>' +
-'<p class="note-text">' + (isEN ? 'The financial statements were authorised for issue by the Board of Directors on ' : 'Penyata kewangan ini telah diluluskan untuk diterbitkan oleh Lembaga Pengarah pada ') + new Date().toLocaleDateString(isEN ? 'en-MY' : 'ms-MY', { day: 'numeric', month: 'long', year: 'numeric' }) + '.</p>' +
+'<p class="note-text">' + (isEN ? 'Registration, domicile and principal activities: to be verified by the preparer.' : 'Pendaftaran, domisil dan aktiviti utama: untuk disahkan oleh penyedia.') + '</p>' +
+'<p class="note-text"><strong>' + draftReportLabel(isEN) + '</strong></p>' +
 
 // Note 2 - Basis of Preparation
 '<div class="section-title">2. ' + (isEN ? 'BASIS OF PREPARATION' : 'ASAS PENYEDIAAN') + '</div>' +
 '<p class="note-text"><strong>2.1 ' + (isEN ? 'Statement of compliance' : 'Penyata pematuhan') + '</strong></p>' +
-'<p class="note-text">' + (isEN ? 'The financial statements of the Company have been prepared in accordance with ' + stdName + ' ("' + stdShort + '") and the requirements of the Companies Act 2016 in Malaysia.' : 'Penyata kewangan Syarikat telah disediakan mengikut ' + stdName + ' ("' + stdShort + '") dan keperluan Akta Syarikat 2016 di Malaysia.') + '</p>' +
+'<p class="note-text">' + (isEN ? 'Selected reporting framework: ' + stdName + ' ("' + stdShort + '"). Compliance and disclosures have not been verified.' : 'Rangka kerja pelaporan dipilih: ' + stdName + ' ("' + stdShort + '"). Pematuhan dan pendedahan belum disahkan.') + '</p>' +
 '<p class="note-text"><strong>2.2 ' + (isEN ? 'Basis of measurement' : 'Asas pengukuran') + '</strong></p>' +
 '<p class="note-text">' + (isEN ? 'The financial statements have been prepared on the historical cost basis.' : 'Penyata kewangan telah disediakan berdasarkan kos sejarah.') + '</p>' +
 '<p class="note-text"><strong>2.3 ' + (isEN ? 'Functional and presentation currency' : 'Mata wang fungsian dan pembentangan') + '</strong></p>' +
@@ -5094,7 +4948,7 @@ ${bodyHtml}
     
     // Labels
     const L = {
-      title: isEN ? 'FINANCIAL STATEMENTS' : 'PENYATA KEWANGAN',
+      title: isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN',
       forYear: isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR',
       contents: isEN ? 'CONTENTS' : 'KANDUNGAN',
       page: isEN ? 'Page' : 'Muka Surat',
@@ -5138,7 +4992,7 @@ ${bodyHtml}
       totalCI: isEN ? 'Total comprehensive income for the year' : 'Jumlah pendapatan komprehensif bagi tahun',
       integral: isEN ? 'The accompanying notes form an integral part of these financial statements.' : 'Nota-nota yang dilampirkan merupakan sebahagian yang tidak terpisahkan daripada penyata kewangan ini.',
       genOn: isEN ? 'Generated on' : 'Dijana pada',
-      incMalaysia: isEN ? 'Incorporated in Malaysia' : 'Diperbadankan di Malaysia',
+      incMalaysia: isEN ? 'Incorporation to be verified' : 'Pemerbadanan untuk disahkan',
       regNo: isEN ? 'Registration No.' : 'No. Pendaftaran',
     };
     
@@ -5391,11 +5245,10 @@ ${bodyHtml}
 <div class="section-subtitle">${L.forYear} 31 DECEMBER ${currentYear}</div>
 
 <div class="note-title">1. ${isEN ? 'GENERAL INFORMATION' : 'MAKLUMAT AM'}</div>
-<p class="note-text">${escapeHtml(coName)} ${isEN ? 'is a private limited company, incorporated and domiciled in Malaysia. The registered office and principal place of business of the Company is located in Malaysia.' : 'adalah sebuah syarikat sendirian berhad yang diperbadankan dan bermastautin di Malaysia. Pejabat berdaftar dan tempat perniagaan utama Syarikat terletak di Malaysia.'}</p>
-<p class="note-text">${isEN ? 'The principal activity of the Company is' : 'Aktiviti utama Syarikat adalah'} ${escapeHtml(config?.activity || (isEN ? 'general trading and services.' : 'perdagangan dan perkhidmatan am.'))}</p>
-
+<p class="note-text">${isEN ? 'Registration, domicile and principal activities: to be verified by the preparer.' : 'Pendaftaran, domisil dan aktiviti utama: untuk disahkan oleh penyedia.'}</p>
 <div class="note-title">2. ${isEN ? 'BASIS OF PREPARATION' : 'ASAS PENYEDIAAN'}</div>
-<p class="note-text">${isEN ? 'The financial statements of the Company have been prepared in accordance with' : 'Penyata kewangan Syarikat telah disediakan mengikut'} ${escapeHtml(stdName)} ${isEN ? 'and the requirements of the Companies Act 2016 in Malaysia.' : 'dan keperluan Akta Syarikat 2016 di Malaysia.'}</p>
+<p class="note-text"><strong>${draftReportLabel(isEN)}</strong></p>
+<p class="note-text">${isEN ? 'Selected reporting framework:' : 'Rangka kerja pelaporan dipilih:'} ${escapeHtml(stdName)}. ${isEN ? 'Compliance and disclosures have not been verified.' : 'Pematuhan dan pendedahan belum disahkan.'}</p>
 
 <div class="note-title">3. ${isEN ? 'PROPERTY, PLANT AND EQUIPMENT' : 'HARTANAH, LOJI DAN PERALATAN'}</div>
 ${res.bs.ppe > 0 ? `
@@ -5463,7 +5316,7 @@ ${res.bs.ppe > 0 ? `
     const pages = [coverPage, tocPage, bsPage, isPage, eqPage, cfPage, notesPage];
     const bodyHtml = pages[0] + pages.slice(1).map(p => `<br clear="all" class="w-pb"/>${p}`).join('');
     
-    return wrapWordHtml({ title: `${coName} - Financial Statements ${currentYear}`, bodyHtml });
+    return wrapWordHtml({ title: `${coName} - ${isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN'} ${currentYear}`, bodyHtml });
   };
   
   // ============================================
@@ -5671,7 +5524,7 @@ ${res.bs.ppe > 0 ? `
       forYear: 'FOR THE FINANCIAL YEAR ENDED',
       asAt: 'AS AT',
       regNo: 'Registration No.',
-      incMalaysia: 'Incorporated in Malaysia',
+      incMalaysia: 'Incorporation to be verified',
       contents: 'CONTENTS',
       page: 'Page',
       continued: 'continued',
@@ -5755,7 +5608,7 @@ ${res.bs.ppe > 0 ? `
       total: 'Total',
       notesIntegral: 'The accompanying notes form an integral part of these financial statements.',
       basisOfPrep: 'BASIS OF PREPARATION',
-      basisText: 'The financial statements of the Company have been prepared in accordance with',
+      basisText: 'Selected reporting framework (compliance not verified):',
       summaryPolicies: 'SUMMARY OF SIGNIFICANT ACCOUNTING POLICIES',
       revenueRecog: 'Revenue recognition',
       ppePolicy: 'Property, plant and equipment',
@@ -5804,7 +5657,7 @@ ${res.bs.ppe > 0 ? `
       forYear: 'BAGI TAHUN KEWANGAN BERAKHIR',
       asAt: 'PADA',
       regNo: 'No. Pendaftaran',
-      incMalaysia: 'Diperbadankan di Malaysia',
+      incMalaysia: 'Pemerbadanan untuk disahkan',
       contents: 'KANDUNGAN',
       page: 'Muka Surat',
       continued: 'sambungan',
@@ -5888,7 +5741,7 @@ ${res.bs.ppe > 0 ? `
       total: 'Jumlah',
       notesIntegral: 'Nota-nota yang dilampirkan merupakan sebahagian yang tidak terpisahkan daripada penyata kewangan ini.',
       basisOfPrep: 'ASAS PENYEDIAAN',
-      basisText: 'Penyata kewangan Syarikat telah disediakan selaras dengan',
+      basisText: 'Rangka kerja pelaporan dipilih (pematuhan belum disahkan):',
       summaryPolicies: 'RINGKASAN POLISI PERAKAUNAN YANG SIGNIFIKAN',
       revenueRecog: 'Pengiktirafan hasil',
       ppePolicy: 'Hartanah, loji dan peralatan',
@@ -6474,6 +6327,7 @@ ${res.bs.ppe > 0 ? `
       </div>
       <div style="margin-bottom:80px;">
         <h2 style="font-size:18pt;font-weight:bold;letter-spacing:2px;">${L.title}</h2>
+        <p style="font-weight:700;">${draftReportLabel(lang !== 'BM')}</p>
         <p style="font-size:12pt;margin-top:25px;">${L.forYear}</p>
         <p style="font-size:14pt;font-weight:bold;margin-top:5px;">${meta.fyeDisplay.toUpperCase()}</p>
       </div>
@@ -6949,15 +6803,17 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     const expMap = { SALARY: isEN ? 'Salaries' : 'Gaji', RENT: isEN ? 'Rent' : 'Sewa', UTILITIES: isEN ? 'Utilities' : 'Utiliti', DEPRECIATION: isEN ? 'Depreciation' : 'Susut Nilai', PROFESSIONAL_FEES: isEN ? 'Prof. Fees' : 'Yuran Prof.', MARKETING: isEN ? 'Marketing' : 'Pemasaran', TRANSPORT: isEN ? 'Transport' : 'Pengangkutan', INSURANCE: isEN ? 'Insurance' : 'Insurans', BANK_CHARGES: isEN ? 'Bank Charges' : 'Caj Bank', MISCELLANEOUS: isEN ? 'Others' : 'Lain-lain' };
     const expenses = Object.entries(expMap).filter(([k]) => res.is.details?.[k] > 0).map(([k, label]) => ({ label, amount: res.is.details[k], pct: res.is.adm > 0 ? res.is.details[k] / res.is.adm * 100 : 0 })).sort((a, b) => b.amount - a.amount).slice(0, 8);
     
-    const calcAgeing = (items) => { const a = { current: 0, d30: 0, d60: 0, d90: 0, over90: 0, total: 0 }; const today = new Date(); items.forEach(inv => { const amt = parseFloat(inv.amount) || 0; const days = Math.max(0, Math.floor((today - new Date(inv.dueDate)) / 86400000)); if (days <= 0) a.current += amt; else if (days <= 30) a.d30 += amt; else if (days <= 60) a.d60 += amt; else if (days <= 90) a.d90 += amt; else a.over90 += amt; a.total += amt; }); return a; };
+    const asOf = bankReportingPeriod?.end ?? null;
+    const ar = calculateOpenItemAgeing(tradeReceivables, asOf, 'customerName');
+    const ap = calculateOpenItemAgeing(tradePayables, asOf, 'supplierName');
     
     const ratios = { gpMargin: res.is.rev > 0 ? res.is.gp / res.is.rev * 100 : 0, npMargin: res.is.rev > 0 ? res.is.np / res.is.rev * 100 : 0, currentRatio: res.bs.totCL > 0 ? res.bs.totCA / res.bs.totCL : null, quickRatio: res.bs.totCL > 0 ? (res.bs.totCA - (res.bs.inv || 0)) / res.bs.totCL : null, debtToEquity: res.bs.totE > 0 ? res.bs.totL / res.bs.totE : 0, roe: res.bs.totE > 0 ? res.is.np / res.bs.totE * 100 : 0, roa: res.bs.totA > 0 ? res.is.np / res.bs.totA * 100 : 0, workingCapital: res.bs.totCA - res.bs.totCL };
     
     const ppeItems = ppeRegister.map(p => { const cost = parseFloat(p.cost) || 0; const accDep = parseFloat(p.accDepBF) || 0; const cat = PPE_CATEGORIES[p.category] || PPE_CATEGORIES['OFFICE_EQUIPMENT']; const currDep = Math.min(cost * (cat.rate / 100), cost - accDep); return { desc: p.description, cost, nbv: cost - accDep - currDep }; });
-    const topDebtors = [...tradeReceivables].sort((a, b) => (parseFloat(b.amount)||0) - (parseFloat(a.amount)||0)).slice(0, 5);
-    const topCreditors = [...tradePayables].sort((a, b) => (parseFloat(b.amount)||0) - (parseFloat(a.amount)||0)).slice(0, 5);
+    const topDebtors = ar.top;
+    const topCreditors = ap.top;
     
-    return { meta: { companyName: companyName || 'Company', companyRegNo: companyRegNo || '', year: currentYear, lang, generated: new Date().toLocaleString() }, is: res.is, bs: res.bs, ratios, expenses, arAgeing: calcAgeing(tradeReceivables), apAgeing: calcAgeing(tradePayables), ppeItems, topDebtors, topCreditors, helpers: { fmtNum, fmtPct, fmtK } };
+    return { meta: { companyName: companyName || 'Company', companyRegNo: companyRegNo || '', year: currentYear, lang, asOf, generated: new Date().toLocaleString() }, is: res.is, bs: res.bs, ratios, expenses, arAgeing: ar.ageing, apAgeing: ap.ageing, ppeItems, topDebtors, topCreditors, helpers: { fmtNum, fmtPct, fmtK } };
   };
 
   const renderManagementPackHtml = (model) => {
@@ -7053,6 +6909,7 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     // PAGE 2: AR/AP & Details
     html += `<div class="page">${hdr}
       <div class="sec"><div class="sec-title">💳 ${isEN ? 'Receivables & Payables Analysis' : 'Analisis Penghutang & Pemiutang'}</div>
+        <p>${isEN ? 'Ageing date' : 'Tarikh pengumuran'}: ${meta.asOf || '—'}. ${isEN ? 'Open items use payments recorded in the schedule; verify those amounts were paid by this date.' : 'Baki terbuka menggunakan bayaran yang direkodkan; sahkan bayaran dibuat sebelum atau pada tarikh ini.'}</p>
         <div class="g2">
           <div class="card ${arAgeing.over90 > arAgeing.total * 0.2 ? 'red' : ''}"><div class="ct">📥 ${isEN ? 'Accounts Receivable Ageing' : 'Pengumuran Penghutang'}</div>
             <table><tr><th>${isEN ? 'Ageing' : 'Umur'}</th><th class="r">${isEN ? 'Amount' : 'Jumlah'}</th><th class="r">%</th><th style="width:70px"></th></tr>
@@ -7061,7 +6918,8 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
             <tr><td>31-60 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtNum(arAgeing.d60)}</td><td class="r">${arAgeing.total > 0 ? fmtPct(arAgeing.d60/arAgeing.total*100) : '-'}</td><td>${bar(arAgeing.total > 0 ? arAgeing.d60/arAgeing.total*100 : 0, '#f59e0b')}</td></tr>
             <tr><td>61-90 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtNum(arAgeing.d90)}</td><td class="r">${arAgeing.total > 0 ? fmtPct(arAgeing.d90/arAgeing.total*100) : '-'}</td><td>${bar(arAgeing.total > 0 ? arAgeing.d90/arAgeing.total*100 : 0, '#f97316')}</td></tr>
             <tr style="background:#fef2f2"><td class="b">> 90 ${isEN ? 'days' : 'hari'}</td><td class="r b" style="color:#dc2626">${fmtNum(arAgeing.over90)}</td><td class="r b">${arAgeing.total > 0 ? fmtPct(arAgeing.over90/arAgeing.total*100) : '-'}</td><td>${bar(arAgeing.total > 0 ? arAgeing.over90/arAgeing.total*100 : 0, '#ef4444')}</td></tr>
-            <tr class="tr"><td>${isEN ? 'Total' : 'Jumlah'}</td><td class="r">${fmtNum(arAgeing.total)}</td><td class="r">100%</td><td></td></tr></table>
+            ${arAgeing.undated > 0 ? `<tr><td>${isEN ? 'Undated / review' : 'Tiada tarikh / semak'}</td><td class="r">${fmtNum(arAgeing.undated)}</td><td></td><td></td></tr>` : ''}
+            <tr class="tr"><td>${isEN ? 'Total' : 'Jumlah'}</td><td class="r">${fmtNum(arAgeing.total)}</td><td class="r">${arAgeing.total > 0 ? '100%' : '—'}</td><td></td></tr></table>
           </div>
           <div class="card"><div class="ct">📤 ${isEN ? 'Accounts Payable Ageing' : 'Pengumuran Pemiutang'}</div>
             <table><tr><th>${isEN ? 'Ageing' : 'Umur'}</th><th class="r">${isEN ? 'Amount' : 'Jumlah'}</th><th class="r">%</th><th style="width:70px"></th></tr>
@@ -7070,17 +6928,18 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
             <tr><td>31-60 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtNum(apAgeing.d60)}</td><td class="r">${apAgeing.total > 0 ? fmtPct(apAgeing.d60/apAgeing.total*100) : '-'}</td><td>${bar(apAgeing.total > 0 ? apAgeing.d60/apAgeing.total*100 : 0, '#f59e0b')}</td></tr>
             <tr><td>61-90 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtNum(apAgeing.d90)}</td><td class="r">${apAgeing.total > 0 ? fmtPct(apAgeing.d90/apAgeing.total*100) : '-'}</td><td>${bar(apAgeing.total > 0 ? apAgeing.d90/apAgeing.total*100 : 0, '#f97316')}</td></tr>
             <tr><td>> 90 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtNum(apAgeing.over90)}</td><td class="r">${apAgeing.total > 0 ? fmtPct(apAgeing.over90/apAgeing.total*100) : '-'}</td><td>${bar(apAgeing.total > 0 ? apAgeing.over90/apAgeing.total*100 : 0, '#ef4444')}</td></tr>
-            <tr class="tr"><td>${isEN ? 'Total' : 'Jumlah'}</td><td class="r">${fmtNum(apAgeing.total)}</td><td class="r">100%</td><td></td></tr></table>
+            ${apAgeing.undated > 0 ? `<tr><td>${isEN ? 'Undated / review' : 'Tiada tarikh / semak'}</td><td class="r">${fmtNum(apAgeing.undated)}</td><td></td><td></td></tr>` : ''}
+            <tr class="tr"><td>${isEN ? 'Total' : 'Jumlah'}</td><td class="r">${fmtNum(apAgeing.total)}</td><td class="r">${apAgeing.total > 0 ? '100%' : '—'}</td><td></td></tr></table>
           </div>
         </div>
       </div>
       ${topDebtors.length > 0 || topCreditors.length > 0 ? `<div class="sec"><div class="g2">
         ${topDebtors.length > 0 ? `<div class="card"><div class="ct">👥 ${isEN ? 'Top 5 Debtors' : 'Top 5 Penghutang'}</div>
           <table><tr><th>${isEN ? 'Customer' : 'Pelanggan'}</th><th class="r">${isEN ? 'Amount' : 'Jumlah'}</th></tr>
-          ${topDebtors.map(c => `<tr><td>${c.customer || c.description || 'N/A'}</td><td class="r">${fmtNum(parseFloat(c.amount)||0)}</td></tr>`).join('')}</table></div>` : '<div></div>'}
+          ${topDebtors.map(c => `<tr><td>${String(c.name).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</td><td class="r">${fmtNum(c.balance)}</td></tr>`).join('')}</table></div>` : '<div></div>'}
         ${topCreditors.length > 0 ? `<div class="card"><div class="ct">🏭 ${isEN ? 'Top 5 Creditors' : 'Top 5 Pemiutang'}</div>
           <table><tr><th>${isEN ? 'Supplier' : 'Pembekal'}</th><th class="r">${isEN ? 'Amount' : 'Jumlah'}</th></tr>
-          ${topCreditors.map(s => `<tr><td>${s.supplier || s.description || 'N/A'}</td><td class="r">${fmtNum(parseFloat(s.amount)||0)}</td></tr>`).join('')}</table></div>` : '<div></div>'}
+          ${topCreditors.map(s => `<tr><td>${String(s.name).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</td><td class="r">${fmtNum(s.balance)}</td></tr>`).join('')}</table></div>` : '<div></div>'}
       </div></div>` : ''}
       ${ppeItems.length > 0 ? `<div class="sec"><div class="sec-title">🏢 ${isEN ? 'Property, Plant & Equipment' : 'Hartanah, Loji & Peralatan'}</div>
         <table><tr><th>${isEN ? 'Description' : 'Keterangan'}</th><th class="r">${isEN ? 'Cost' : 'Kos'}</th><th class="r">${isEN ? 'NBV' : 'NBV'}</th></tr>
@@ -7157,23 +7016,12 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     };
 
     // ── Ageing ────────────────────────────────────────────────
-    const age = (items) => {
-      const a = { cur:0, d30:0, d60:0, d90:0, ov:0, tot:0 };
-      const now = new Date();
-      items.forEach(x => {
-        const out = (parseFloat(x.amount)||0) - (parseFloat(x.paid)||0);
-        if (out <= 0) return;
-        const days = x.dueDate ? Math.max(0, Math.floor((now - new Date(x.dueDate)) / 86400000)) : 0;
-        if (!x.dueDate || days <= 0) a.cur += out;
-        else if (days <= 30) a.d30 += out;
-        else if (days <= 60) a.d60 += out;
-        else if (days <= 90) a.d90 += out;
-        else a.ov += out;
-        a.tot += out;
-      });
-      return a;
+    const ageingAsOf = bankReportingPeriod?.end ?? null;
+    const age = (items, party) => {
+      const a = calculateOpenItemAgeing(items, ageingAsOf, party).ageing;
+      return { ...a, cur: a.current, ov: a.over90, tot: a.total };
     };
-    const arA = age(tradeReceivables), apA = age(tradePayables);
+    const arA = age(tradeReceivables, 'customerName'), apA = age(tradePayables, 'supplierName');
 
     // ── Meta ──────────────────────────────────────────────────
     const coName   = companyName || 'Company';
@@ -7561,6 +7409,7 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
             <tr><td>31–60 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtN(arA.d60)}</td><td class="r">${fmtP(arA.d60/arA.tot*100)}</td><td>${bar(arA.d60/arA.tot*100,'#f59e0b')}</td></tr>
             <tr><td>61–90 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtN(arA.d90)}</td><td class="r">${fmtP(arA.d90/arA.tot*100)}</td><td>${bar(arA.d90/arA.tot*100,'#f97316')}</td></tr>
             <tr style="background:#fef2f2"><td class="b">> 90 ${isEN ? 'days' : 'hari'}</td><td class="r b" style="color:#dc2626">${fmtN(arA.ov)}</td><td class="r" style="color:#dc2626">${fmtP(arA.ov/arA.tot*100)}</td><td>${bar(arA.ov/arA.tot*100,'#ef4444')}</td></tr>
+            ${arA.undated > 0 ? `<tr><td>${isEN ? 'Undated / review' : 'Tiada tarikh / semak'}</td><td class="r">${fmtN(arA.undated)}</td><td></td><td></td></tr>` : ''}
             <tr class="tr-tot"><td>${isEN ? 'Total Outstanding' : 'Jumlah Tertunggak'}</td><td class="r">${fmtN(arA.tot)}</td><td class="r">100%</td><td></td></tr>
           </table>
           ${tradeReceivables.length > 0 ? `<div class="sh" style="margin-top:5px">${isEN ? 'Top Debtors' : 'Penghutang Utama'}</div>
@@ -7577,6 +7426,7 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
             <tr><td>31–60 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtN(apA.d60)}</td><td class="r">${fmtP(apA.d60/apA.tot*100)}</td><td>${bar(apA.d60/apA.tot*100,'#f59e0b')}</td></tr>
             <tr><td>61–90 ${isEN ? 'days' : 'hari'}</td><td class="r">${fmtN(apA.d90)}</td><td class="r">${fmtP(apA.d90/apA.tot*100)}</td><td>${bar(apA.d90/apA.tot*100,'#f97316')}</td></tr>
             <tr><td class="b">> 90 ${isEN ? 'days' : 'hari'}</td><td class="r b">${fmtN(apA.ov)}</td><td class="r">${fmtP(apA.ov/apA.tot*100)}</td><td>${bar(apA.ov/apA.tot*100,'#ef4444')}</td></tr>
+            ${apA.undated > 0 ? `<tr><td>${isEN ? 'Undated / review' : 'Tiada tarikh / semak'}</td><td class="r">${fmtN(apA.undated)}</td><td></td><td></td></tr>` : ''}
             <tr class="tr-tot"><td>${isEN ? 'Total Outstanding' : 'Jumlah Tertunggak'}</td><td class="r">${fmtN(apA.tot)}</td><td class="r">100%</td><td></td></tr>
           </table>
           ${tradePayables.length > 0 ? `<div class="sh" style="margin-top:5px">${isEN ? 'Top Creditors' : 'Pemiutang Utama'}</div>
@@ -7744,6 +7594,7 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
         ['31-60 ' + (isEN ? 'days' : 'hari'), fmtNum(arAgeing.d60), fmtNum(apAgeing.d60)],
         ['61-90 ' + (isEN ? 'days' : 'hari'), fmtNum(arAgeing.d90), fmtNum(apAgeing.d90)],
         ['> 90 ' + (isEN ? 'days' : 'hari'), fmtNum(arAgeing.over90), fmtNum(apAgeing.over90)],
+        [isEN ? 'Undated / review' : 'Tiada tarikh / semak', fmtNum(arAgeing.undated), fmtNum(apAgeing.undated)],
         [isEN ? 'Total' : 'Jumlah', fmtNum(arAgeing.total), fmtNum(apAgeing.total)]
       ];
       
@@ -7851,9 +7702,9 @@ p { margin: 8px 0; }
 <div class="cover-spacer"></div>
 <h1 style="font-size: 24pt;">${coName.toUpperCase()}</h1>
 <p>(${isEN ? 'Registration No.' : 'No. Pendaftaran'}: ${coReg})</p>
-<p>(${isEN ? 'Incorporated in Malaysia' : 'Diperbadankan di Malaysia'})</p>
+<p>(${isEN ? 'Incorporation to be verified' : 'Pemerbadanan untuk disahkan'})</p>
 <div class="cover-spacer"></div>
-<h1 style="font-size: 20pt;">${isEN ? 'FINANCIAL STATEMENTS' : 'PENYATA KEWANGAN'}</h1>
+<h1 style="font-size: 20pt;">${isEN ? 'DRAFT FINANCIAL STATEMENTS' : 'DRAF PENYATA KEWANGAN'}</h1>
 <p style="font-size: 14pt;">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'}</p>
 <p style="font-size: 16pt; font-weight: bold;">${fyeDisplay.toUpperCase()}</p>
 <div class="cover-spacer"></div>
@@ -8275,21 +8126,14 @@ ${res.cf.netFinancing === 0 ? `<tr>
 <p class="center">${isEN ? 'FOR THE FINANCIAL YEAR ENDED' : 'BAGI TAHUN KEWANGAN BERAKHIR'} ${fyeDisplay.toUpperCase()}</p>
 
 <h3>1. ${isEN ? 'CORPORATE INFORMATION' : 'MAKLUMAT KORPORAT'}</h3>
-<p>${isEN 
-  ? 'The Company is a private limited company, incorporated and domiciled in Malaysia. The registered office and principal place of business of the Company is located in Malaysia.'
-  : 'Syarikat adalah sebuah syarikat sendirian berhad, diperbadankan dan bermastautin di Malaysia. Pejabat berdaftar dan tempat perniagaan utama Syarikat terletak di Malaysia.'}</p>
-<p>${isEN
-  ? 'The principal activities of the Company consist of general trading and provision of services.'
-  : 'Aktiviti utama Syarikat terdiri daripada perdagangan am dan penyediaan perkhidmatan.'}</p>
-<p>${isEN
-  ? 'The financial statements were authorised for issue by the Board of Directors on ' + fyeDisplay + '.'
-  : 'Penyata kewangan telah diluluskan untuk diterbitkan oleh Lembaga Pengarah pada ' + fyeDisplay + '.'}</p>
+<p>${isEN ? 'Registration, domicile and principal activities: to be verified by the preparer.' : 'Pendaftaran, domisil dan aktiviti utama: untuk disahkan oleh penyedia.'}</p>
+<p><strong>${draftReportLabel(isEN)}</strong></p>
 
 <h3>2. ${isEN ? 'BASIS OF PREPARATION' : 'ASAS PENYEDIAAN'}</h3>
 <p><strong>(a) ${isEN ? 'Statement of compliance' : 'Penyata pematuhan'}</strong></p>
 <p>${isEN 
-  ? 'The financial statements of the Company have been prepared in accordance with ' + stdName + ' and the requirements of the Companies Act 2016 in Malaysia.'
-  : 'Penyata kewangan Syarikat telah disediakan mengikut ' + stdName + ' dan keperluan Akta Syarikat 2016 di Malaysia.'}</p>
+  ? 'Selected reporting framework (compliance not verified): ' + stdName + '.'
+  : 'Rangka kerja pelaporan dipilih (pematuhan belum disahkan): ' + stdName + '.'}</p>
 <p><strong>(b) ${isEN ? 'Basis of measurement' : 'Asas pengukuran'}</strong></p>
 <p>${isEN
   ? 'The financial statements have been prepared under the historical cost convention.'
@@ -8411,81 +8255,6 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
   : 'Para pengarah berpendapat bahawa semua transaksi dengan pihak berkaitan telah dibuat dalam perjalanan biasa perniagaan dan telah ditetapkan berdasarkan terma dan syarat yang tidak kurang menguntungkan daripada transaksi dengan pihak tidak berkaitan.'}</p>
 
 <div class="page-break"></div>
-
-<!-- STATEMENT BY DIRECTORS -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'STATEMENT BY DIRECTORS' : 'PENYATA OLEH PENGARAH'}</h2>
-<p class="center">${isEN ? 'PURSUANT TO SECTION 251(2) OF THE COMPANIES ACT 2016' : 'MENURUT SEKSYEN 251(2) AKTA SYARIKAT 2016'}</p>
-
-<p>${isEN
-  ? `We, the undersigned, being two of the directors of ${coName}, do hereby state that, in our opinion, the financial statements set out on the preceding pages are drawn up so as to give a true and fair view of the financial position of the Company as at 31 December ${currentYear} and of its financial performance and cash flows for the financial year then ended in accordance with ${stdName} and the Companies Act 2016 in Malaysia.`
-  : `Kami, yang bertandatangan di bawah, selaku dua daripada pengarah ${coName}, dengan ini menyatakan bahawa, pada pendapat kami, penyata kewangan yang ditetapkan di halaman-halaman sebelumnya disediakan sedemikian rupa untuk memberikan gambaran yang benar dan saksama tentang kedudukan kewangan Syarikat pada 31 Disember ${currentYear} dan prestasi kewangan serta aliran tunai bagi tahun kewangan yang berakhir pada tarikh tersebut selaras dengan ${stdName} dan Akta Syarikat 2016 di Malaysia.`}</p>
-
-<p>${isEN
-  ? 'Signed in accordance with a resolution of the Board of Directors dated:'
-  : 'Ditandatangani mengikut resolusi Lembaga Pengarah bertarikh:'}</p>
-
-<br/>
-<table style="width: 100%; margin-top: 30px;">
-<tr>
-  <td style="width: 45%;">
-    <div style="border-top: 1px solid #000; padding-top: 6px;">
-      <p><strong>${isEN ? 'Signature' : 'Tandatangan'}</strong></p>
-      <p>${isEN ? 'Name:' : 'Nama:'} ________________________________</p>
-      <p>${isEN ? 'NRIC No.:' : 'No. KP:'} ____________________________</p>
-      <p>${isEN ? 'Director' : 'Pengarah'}</p>
-    </div>
-  </td>
-  <td style="width: 10%;"></td>
-  <td style="width: 45%;">
-    <div style="border-top: 1px solid #000; padding-top: 6px;">
-      <p><strong>${isEN ? 'Signature' : 'Tandatangan'}</strong></p>
-      <p>${isEN ? 'Name:' : 'Nama:'} ________________________________</p>
-      <p>${isEN ? 'NRIC No.:' : 'No. KP:'} ____________________________</p>
-      <p>${isEN ? 'Director' : 'Pengarah'}</p>
-    </div>
-  </td>
-</tr>
-</table>
-
-<p style="margin-top: 30px;">${isEN ? 'Place:' : 'Tempat:'} Malaysia &nbsp;&nbsp;&nbsp; ${isEN ? 'Date:' : 'Tarikh:'} ____________________________</p>
-
-<div class="page-break"></div>
-
-<!-- STATUTORY DECLARATION -->
-<h1>${coName.toUpperCase()}</h1>
-<h2>${isEN ? 'STATUTORY DECLARATION' : 'PERISYTIHARAN BERKANUN'}</h2>
-<p class="center">${isEN ? 'PURSUANT TO SECTION 251(1)(b) OF THE COMPANIES ACT 2016' : 'MENURUT SEKSYEN 251(1)(b) AKTA SYARIKAT 2016'}</p>
-
-<p>${isEN
-  ? `I, ________________________________ (NRIC No.: ____________________), being the ${companyType === 'ENTERPRISE' ? 'person primarily responsible for' : 'officer primarily responsible for'} the financial management of ${coName}, do solemnly and sincerely declare that the financial statements set out on the preceding pages are, to the best of my knowledge and belief, correct.`
-  : `Saya, ________________________________ (No. KP: ____________________), selaku pegawai yang terutamanya bertanggungjawab terhadap pengurusan kewangan ${coName}, dengan ini mengaku dengan sesungguh dan seikhlasnya bahawa penyata kewangan yang ditetapkan di halaman-halaman sebelumnya adalah, mengikut sebaik-baik pengetahuan dan kepercayaan saya, betul.`}</p>
-
-<p>${isEN
-  ? 'And I make this solemn declaration conscientiously believing the same to be true, and by virtue of the Statutory Declarations Act 1960.'
-  : 'Dan saya membuat perisytiharan yang khidmat ini dengan penuh keinsafan mempercayai bahawa ia adalah benar, dan menurut Akta Akuan Berkanun 1960.'}</p>
-
-<br/>
-<table style="width: 100%; margin-top: 30px;">
-<tr>
-  <td style="width: 45%;">
-    <div style="border-top: 1px solid #000; padding-top: 6px;">
-      <p><strong>${isEN ? 'Signature' : 'Tandatangan'}</strong></p>
-      <p>${isEN ? 'Name:' : 'Nama:'} ________________________________</p>
-      <p>${isEN ? 'NRIC No.:' : 'No. KP:'} ____________________________</p>
-    </div>
-  </td>
-  <td style="width: 55%;"></td>
-</tr>
-</table>
-
-<p style="margin-top: 20px;">${isEN ? 'Subscribed and solemnly declared by the above-named at' : 'Dilanggan dan diakui dengan sesungguhnya oleh yang tersebut namanya di atas di'} Malaysia ${isEN ? 'on' : 'pada'} ____________________________</p>
-<br/>
-<p>${isEN ? 'Before me,' : 'Di hadapan saya,'}</p>
-<br/><br/>
-<div style="border-top: 1px solid #000; width: 50%; padding-top: 6px;">
-<p>${isEN ? 'Commissioner for Oaths' : 'Pesuruhjaya Sumpah'}</p>
-</div>
 
 </body>
 </html>`;
@@ -8698,11 +8467,12 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
       [(isEN ? 'FOR THE FINANCIAL YEAR ENDED ' : 'BAGI TAHUN KEWANGAN BERAKHIR ') + fyeDisplay.toUpperCase()],
       [],
       [isEN ? '1. GENERAL INFORMATION' : '1. MAKLUMAT AM'],
-      [(isEN ? 'The Company is incorporated and domiciled in Malaysia.' : 'Syarikat diperbadankan dan bermastautin di Malaysia.')],
+      [isEN ? 'Registration and domicile: to be verified by the preparer.' : 'Pendaftaran dan domisil: untuk disahkan oleh penyedia.'],
       [(isEN ? 'Principal activities: To be confirmed by the preparer.' : 'Aktiviti utama: Untuk disahkan oleh penyedia.')],
       [],
       [isEN ? '2. BASIS OF PREPARATION' : '2. ASAS PENYEDIAAN'],
-      [(isEN ? 'These financial statements have been prepared in accordance with ' + stdName + '.' : 'Penyata kewangan ini telah disediakan mengikut ' + stdName + '.')],
+      [draftReportLabel(isEN)],
+      [(isEN ? 'Selected reporting framework (compliance not verified): ' : 'Rangka kerja pelaporan dipilih (pematuhan belum disahkan): ') + stdName],
       [],
       [isEN ? '3. SIGNIFICANT ACCOUNTING POLICIES' : '3. DASAR PERAKAUNAN PENTING'],
       [isEN ? '(a) Property, plant and equipment' : '(a) Hartanah, loji dan peralatan'],
@@ -8792,6 +8562,10 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
   const exp = () => {
     if (!reportsCurrent) {
       alert('The reports are out of date. Go to Opening and generate the financial statements again.');
+      return;
+    }
+    if (res.postingIssues?.length || res.controlIssues?.length) {
+      alert('Export is blocked until you resolve the posting and control-account differences shown in Journal Entries.');
       return;
     }
     const movement = res.tb.reduce((sum, row) => sum + (row.cl || 0), 0);
@@ -9261,6 +9035,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
       // Snapshots and adjustments
       fsSnapshots,
       adjustmentLog,
+      manualJournals,
       // Results (if generated)
       res
     };
@@ -9290,14 +9065,11 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
     reader.onload = (event) => {
       try {
         const data = JSON.parse(event.target.result);
-        if (!data || typeof data !== 'object' || Array.isArray(data) ||
-            (data.companyType && !Object.hasOwn(COMPANY_TYPES, data.companyType)) ||
-            ['txs', 'cashTxs', 'banks', 'ppeRegister', 'caScheduleItems', 'priorISItems', 'priorBSItems']
-              .some(key => data[key] != null && (!Array.isArray(data[key]) || data[key].some(row => !row || typeof row !== 'object' || Array.isArray(row)))) ||
-            (data.taxSettings != null && (typeof data.taxSettings !== 'object' || Array.isArray(data.taxSettings)))) {
-          throw new Error('Invalid Ashcore session structure');
+        validateSessionCollections(data);
+        if (data.companyType && !Object.hasOwn(COMPANY_TYPES, data.companyType)) {
+          throw new Error('Unknown company type');
         }
-        
+
         // Restore company info
         if (data.companyName) setCompanyName(data.companyName);
         if (data.companyRegNo) setCompanyRegNo(data.companyRegNo);
@@ -9350,6 +9122,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
         // Restore snapshots and adjustments (v1.2+)
         if (data.fsSnapshots) setFsSnapshots(data.fsSnapshots);
         if (data.adjustmentLog) setAdjustmentLog(data.adjustmentLog);
+        setManualJournals(Array.isArray(data.manualJournals) ? data.manualJournals.filter(row => row && typeof row === 'object' && !Array.isArray(row)) : []);
         
         // Restore tax settings (merge with defaults to handle old sessions)
         // V10: Handle migration from 2-tier to 3-tier tax settings
@@ -9384,24 +9157,21 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
           }));
         }
         
-        // Restore results
-        setRes(data.res && typeof data.res === "object" && data.res.is && data.res.bs && data.res.cf && Array.isArray(data.res.tb) ? data.res : null);
+        // Results have derived inputs, assumptions and prior app versions. Regenerate
+        // from validated inputs instead of rendering unverified saved report objects.
+        setRes(null);
         setGeneratedFrom(null);
-        
-        setLogs(prev => [...prev, { t: 'ok', m: `Session loaded: ${file.name} (saved ${data.savedAt ? new Date(data.savedAt).toLocaleString() : 'unknown'})` }]);
-        
-        // Navigate to appropriate tab
-        if (data.res) {
-          setTab('journal');
-        } else if (data.txs && data.txs.length > 0) {
-          setTab('review');
+        setShowExportModal(false);
+        setPreviewContent(null);
+        setLogs(prev => [...prev, { t: 'ok', m: `Session loaded: ${file.name}. Generate financial statements again to review the restored inputs.` }]);
+        if (data.txs?.length || data.cashTxs?.length || data.res) {
+          setTab('balances');
         } else if (data.companyType) {
           setTab('priorfs');
         }
-        
       } catch (err) {
         setLogs(prev => [...prev, { t: 'error', m: `Error loading session: ${err.message}` }]);
-        alert('Error loading session file. Please check the file format.');
+        alert('Session not loaded. ' + err.message);
       }
     };
     reader.readAsText(file);
@@ -9438,6 +9208,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
     // Reset snapshots and adjustments
     setFsSnapshots([]);
     setAdjustmentLog([]);
+    setManualJournals([]);
     setTab('setup');
   };
 
@@ -9478,7 +9249,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
       <input type="file" ref={loadSessionFile} onChange={loadSession} accept=".json" style={{ display: 'none' }} />
       
       {/* Export Modal */}
-      {showExportModal && (
+      {showExportModal && reportsCurrent && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
           <div style={{ background: 'linear-gradient(145deg, #1f2937, #111827)', borderRadius: 16, border: '1px solid rgba(75,85,99,0.3)', padding: 24, maxWidth: 520, width: '90%', maxHeight: '90vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
@@ -9548,11 +9319,11 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
             </div>
 
             <div style={{ borderTop: '1px solid rgba(75,85,99,0.3)', paddingTop: 12, marginBottom: 10 }}>
-              <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 10, textAlign: 'center' }}>— Statutory Accounts Exports ({config?.standard || 'MPERS'}-compliant) —</div>
+              <div style={{ fontSize: 10, color: '#6b7280', marginBottom: 10, textAlign: 'center' }}>— Draft Financial Statement Exports ({config?.standard || 'MPERS'} selected) —</div>
             </div>
 
             <p style={{ fontSize: 11, color: '#9ca3af', marginBottom: 14, display: 'none' }}>
-              Generate {config?.standard || 'MPERS'}-compliant financial statements. Choose format and language:
+              Draft working papers only. Selected framework: {config?.standard || 'MPERS'}. Choose format and language:
             </p>
             
             {/* PDF Export */}
@@ -10482,26 +10253,27 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                       </div>
                       <div>
                         <div style={{ fontSize: 11, color: '#9ca3af', marginBottom: 4 }}>Select Month</div>
-                        <select value={selectedMonth} onChange={e => setSelectedMonth(e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
-                          {MONTHS.map(m => <option key={m} value={m}>{m} {currentYear}</option>)}
+                        <select value={activeStatementMonth} onChange={e => setSelectedMonth(e.target.value)} style={{ ...inputStyle, cursor: 'pointer' }}>
+                          {!bankUploadMonths.length && <option value="">Confirm the reporting period in Setup</option>}
+                          {bankUploadMonths.map(m => <option key={m} value={m}>{bankUploadMonthLabel(m)}</option>)}
                         </select>
                       </div>
                     </div>
 
                     {/* Show current selection status */}
                     {selectedBank && (() => {
-                      const stmt = bankStatements[selectedBank]?.[selectedMonth];
+                      const stmt = bankStatements[selectedBank]?.[activeStatementMonth];
                       const bank = banks.find(b => b.id === selectedBank);
                       if (stmt?.uploaded) {
                         return (
                           <div style={{ background: 'rgba(52,211,153,0.1)', border: '1px solid rgba(52,211,153,0.3)', borderRadius: 8, padding: 12, marginBottom: 12 }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <div>
-                                <div style={{ fontSize: 12, fontWeight: 600, color: '#34d399' }}>✓ {bank?.name} - {selectedMonth}</div>
-                                <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>{stmt.file} • {txs.filter(tx => belongsToStatement(tx, { bankId: selectedBank, bankName: bank?.name || selectedBank, month: selectedMonth })).length} transactions</div>
+                                <div style={{ fontSize: 12, fontWeight: 600, color: '#34d399' }}>✓ {bank?.name} - {activeStatementMonth}</div>
+                                <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>{stmt.file} • {txs.filter(tx => belongsToStatement(tx, { bankId: selectedBank, bankName: bank?.name || selectedBank, month: activeStatementMonth })).length} transactions</div>
                               </div>
                               <button 
-                                onClick={() => removeStatementTxs(selectedBank, selectedMonth)} disabled={busy}
+                                onClick={() => removeStatementTxs(selectedBank, activeStatementMonth)} disabled={busy}
                                 style={{ 
                                   padding: '6px 12px', background: 'rgba(239,68,68,0.2)', 
                                   border: '1px solid rgba(239,68,68,0.3)', borderRadius: 6,
@@ -10517,8 +10289,8 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                       return null;
                     })()}
 
-                    <div style={{ border: '2px dashed rgba(99,102,241,0.4)', borderRadius: 8, padding: 20, textAlign: 'center', cursor: selectedBank ? 'pointer' : 'not-allowed', marginBottom: 12, opacity: selectedBank ? 1 : 0.5 }} onClick={() => selectedBank && !busy && fileRef.current?.click()}>
-                      <input ref={fileRef} type="file" accept=".csv,.txt,.tsv,.pdf,.xlsx,.xls" multiple disabled={busy} onChange={handleFileUpload} style={{ display: 'none' }} />
+                    <div style={{ border: '2px dashed rgba(99,102,241,0.4)', borderRadius: 8, padding: 20, textAlign: 'center', cursor: selectedBank ? 'pointer' : 'not-allowed', marginBottom: 12, opacity: selectedBank ? 1 : 0.5 }} onClick={() => selectedBank && activeStatementMonth && !busy && fileRef.current?.click()}>
+                      <input ref={fileRef} type="file" accept=".csv,.txt,.tsv,.pdf,.xlsx,.xls" multiple disabled={busy || !activeStatementMonth} onChange={handleFileUpload} style={{ display: 'none' }} />
                       <div style={{ fontSize: 28, marginBottom: 8 }}>📄</div>
                       <div style={{ fontWeight: 600, fontSize: 12 }}>{busy ? 'Processing...' : 'Click to upload CSV, Excel, TXT or PDF'}</div>
                       <div style={{ fontSize: 10, color: '#6b7280', marginTop: 4 }}>Supports .csv, .xlsx, .xls, .txt, .pdf</div>
@@ -10528,7 +10300,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     <div style={{ marginBottom: 12 }}>
                       <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 6, color: '#fbbf24' }}>📋 For PDF files - paste extracted text:</div>
                       <textarea value={pdfText} onChange={e => setPdfText(e.target.value)} placeholder="If your bank only provides PDF statements, open the PDF, select all text (Ctrl+A), copy (Ctrl+C), and paste here..." style={{ width: '100%', height: 80, background: 'rgba(17,24,39,0.6)', border: '1px solid rgba(75,85,99,0.3)', borderRadius: 6, padding: 8, color: '#e5e7eb', fontSize: 11, resize: 'vertical' }} />
-                      <button onClick={parsePastedText} disabled={busy || !pdfText.trim() || !selectedBank} style={{ marginTop: 6, padding: '6px 14px', background: (pdfText.trim() && selectedBank) ? 'linear-gradient(135deg, #f59e0b, #d97706)' : 'rgba(75,85,99,0.3)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, fontWeight: 600, cursor: (pdfText.trim() && selectedBank) ? 'pointer' : 'not-allowed' }}>Parse PDF Text</button>
+                      <button onClick={parsePastedText} disabled={busy || !pdfText.trim() || !selectedBank || !activeStatementMonth} style={{ marginTop: 6, padding: '6px 14px', background: (pdfText.trim() && selectedBank) ? 'linear-gradient(135deg, #f59e0b, #d97706)' : 'rgba(75,85,99,0.3)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, fontWeight: 600, cursor: (pdfText.trim() && selectedBank) ? 'pointer' : 'not-allowed' }}>Parse PDF Text</button>
                     </div>
 
                     {logs.length > 0 && (
@@ -10553,14 +10325,14 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     <thead>
                       <tr>
                         <th style={{ padding: 6, textAlign: 'left', borderBottom: '1px solid rgba(75,85,99,0.3)' }}>Bank</th>
-                        {MONTHS.map(m => <th key={m} style={{ padding: 4, textAlign: 'center', borderBottom: '1px solid rgba(75,85,99,0.3)', fontSize: 9 }}>{m}</th>)}
+                        {bankUploadMonths.map(m => <th key={m} style={{ padding: 4, textAlign: 'center', borderBottom: '1px solid rgba(75,85,99,0.3)', fontSize: 9 }}>{bankUploadMonthLabel(m)}</th>)}
                       </tr>
                     </thead>
                     <tbody>
                       {banks.map(bank => (
                         <tr key={bank.id}>
                           <td style={{ padding: 6, fontWeight: 600 }}>{bank.name}</td>
-                          {MONTHS.map(m => {
+                          {bankUploadMonths.map(m => {
                             const stmt = bankStatements[bank.id]?.[m];
                             return (
                               <td key={m} style={{ padding: 4, textAlign: 'center' }}>
@@ -12008,6 +11780,25 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
         {/* Subledger Tab */}
         {tab === 'subledger' && (
           <div>
+            <section style={{ padding: 12, border: '1px solid #374151', borderRadius: 8 }}>
+              <div style={{ fontWeight: 700 }}>Non-cash adjustment journals</div>
+              <p style={{ color: '#9ca3af', fontSize: 11 }}>Post accruals, prepayments, deferrals, corrections or a reversal using the actual document date. These post to the trial balance when statements are generated. Record bank and cash separately. The old adjustment log is notes only.</p>
+              <form style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }} onSubmit={e => {
+                e.preventDefault();
+                const candidate = [...manualJournals, journalForm];
+                const result = documentPostings({ journals: candidate, period: bankReportingPeriod, invoiceAccounts, journalAccounts: new Set(Object.keys(journalAccounts)) });
+                if (result.issues.length) { alert(result.issues.join('\n')); return; }
+                setManualJournals(candidate);
+                setJournalForm({ date: '', ref: '', desc: '', amount: '', debit: '', credit: '' });
+              }}>
+                <input required aria-label="Journal date" type="date" style={inputStyle} value={journalForm.date} onChange={e => setJournalForm({ ...journalForm, date: e.target.value })} />
+                {['ref','desc','amount'].map(field => <input key={field} required aria-label={'Journal ' + field} placeholder={{ref:'Reference',desc:'Description',amount:'Amount (RM)'}[field]} type={field === 'amount' ? 'number' : 'text'} step={field === 'amount' ? '0.01' : undefined} style={inputStyle} value={journalForm[field]} onChange={e => setJournalForm({ ...journalForm, [field]: e.target.value })} />)}
+                {['debit','credit'].map(side => <select key={side} required aria-label={'Journal ' + side} style={inputStyle} value={journalForm[side]} onChange={e => setJournalForm({ ...journalForm, [side]: e.target.value })}><option value="">{side === 'debit' ? 'Debit account' : 'Credit account'}</option>{Object.entries(journalAccounts).map(([code,label]) => <option key={code} value={code}>{label}</option>)}</select>)}
+                <button type="submit" style={nextBtnStyle}>Add journal</button>
+              </form>
+              {manualJournals.map((row, i) => <div key={i} style={{ marginTop: 8, fontSize: 11 }}>{row.date} · {row.ref} · {row.desc} · {journalAccounts[row.debit] || row.debit} / {journalAccounts[row.credit] || row.credit} · {fmt(Number(row.amount) || 0)} <button type="button" onClick={() => { if (confirm('Remove this draft journal? Regenerate reports afterward.')) setManualJournals(rows => rows.filter((_, n) => n !== i)); }}>Remove</button></div>)}
+            </section>
+
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
               <button onClick={goBack} style={backBtnStyle}>← Cash</button>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -12294,44 +12085,10 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                   <button onClick={addReceivable} style={{ padding: '4px 10px', background: 'rgba(251,191,36,0.2)', border: 'none', borderRadius: 4, color: '#fbbf24', fontSize: 10, cursor: 'pointer' }}>+ Add Customer</button>
                 </div>
 
-                {/* AR Control Account — auto-derived from OB tab + classify RECEIPT_DEBTOR */}
-                {(() => {
-                  const obAR = parseFloat(ob.trade_receivables) || 0;
-                  const receiptDebtorTotal = txs
-                    .filter(tx => (tx.classification || '') === 'RECEIPT_DEBTOR')
-                    .reduce((sum, tx) => sum + Math.abs(parseFloat(tx.amount) || 0), 0);
-                  const closingAR = obAR - receiptDebtorTotal;
-                  const diff = Math.abs(closingAR - subledgerTotals.receivables);
-                  return (
-                    <div style={{ margin: '10px 12px 0', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.3)', borderRadius: 8, padding: 10 }}>
-                      <div style={{ fontSize: 10, fontWeight: 700, color: '#fbbf24', marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        📋 AR Control Account <span style={{ fontSize: 8, color: '#9ca3af', fontWeight: 400 }}>auto-linked from Opening Balances &amp; Classify</span>
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '4px 12px', fontSize: 10 }}>
-                        <span style={{ color: '#9ca3af' }}>Opening Balance (from OB tab)</span>
-                        <span style={{ fontFamily: 'monospace', color: '#e5e7eb', textAlign: 'right' }}>{fmt(obAR)}</span>
-                        <span style={{ color: '#9ca3af' }}>
-                          Less: Collections — RECEIPT_DEBTOR
-                          <span style={{ fontSize: 8, color: '#6b7280', marginLeft: 6 }}>({txs.filter(tx => tx.classification === 'RECEIPT_DEBTOR').length} txns from classify)</span>
-                        </span>
-                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>({fmt(receiptDebtorTotal)})</span>
-                        <span style={{ color: '#fbbf24', fontWeight: 600, borderTop: '1px solid rgba(251,191,36,0.3)', paddingTop: 4 }}>Closing AR Balance</span>
-                        <span style={{ fontFamily: 'monospace', color: closingAR <= 0 ? '#34d399' : '#fbbf24', fontWeight: 700, textAlign: 'right', borderTop: '1px solid rgba(251,191,36,0.3)', paddingTop: 4 }}>{fmt(closingAR)}</span>
-                      </div>
-                      {tradeReceivables.length > 0 && (
-                        <div style={{ marginTop: 8, fontSize: 9, padding: '4px 8px', borderRadius: 4, background: diff < 1 ? 'rgba(52,211,153,0.1)' : 'rgba(251,191,36,0.1)', color: diff < 1 ? '#34d399' : '#fbbf24' }}>
-                          {diff < 1 ? '✓ Matches customer aging list' : `⚠ Diff vs aging list: ${fmt(diff)}`}
-                        </div>
-                      )}
-                      {obAR === 0 && receiptDebtorTotal === 0 && (
-                        <div style={{ marginTop: 6, fontSize: 9, color: '#6b7280', fontStyle: 'italic' }}>
-                          Set opening balance in the Opening Balances tab, then classify RECEIPT_DEBTOR transactions in Classify to populate this control account.
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-
+                <div style={{ padding: '8px 16px', color: '#9ca3af', fontSize: 10 }}>
+                  Select a posting account for each new credit invoice or credit note. Opening invoices and documents posted elsewhere stay schedule-only. Classify actual receipts to Trade Receivables and update the Paid amount in the schedule.
+                  {reportsCurrent && ` Closing AR in trial balance: ${fmt(res.tb.find(row => row.acc === 'trade_receivables')?.cl || 0)}.`}
+                </div>
                 <div style={{ padding: 12, maxHeight: 260, overflowY: 'auto', marginTop: 10 }}>
                   {tradeReceivables.length === 0 ? (
                     <div style={{ padding: '8px 4px', textAlign: 'center', color: '#6b7280', fontSize: 10 }}>No per-customer detail yet. Click "+ Add Customer" to build an ageing schedule.</div>
@@ -12350,6 +12107,15 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                             <input type="number" value={item.paid} onChange={e => updateReceivable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#fbbf24' : '#34d399' }}>{fmt(balance).replace('MYR', '')}</span>
                             <button onClick={() => removeReceivable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+
+                            <div style={{ gridColumn: '1 / -1', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                              <label>Document date <input type="date" aria-label="AR document date" value={item.invoiceDate || ''} onChange={e => updateReceivable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
+                              <label>Due date <input type="date" aria-label="AR due date" value={item.dueDate || ''} onChange={e => updateReceivable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
+                              <select aria-label="AR posting account" value={item.postingAccount || ''} onChange={e => updateReceivable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
+                                <option value="">Schedule only (no posting)</option>
+                                {[...invoiceAccounts.AR].map(code => <option key={code} value={code}>{postingAccounts[code]}</option>)}
+                              </select>
+                            </div>
                           </div>
                         );
                       })}
@@ -12389,6 +12155,15 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                             <input type="number" value={item.paid} onChange={e => updatePayable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#f87171' : '#34d399' }}>{fmt(balance).replace('MYR', '')}</span>
                             <button onClick={() => removePayable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+
+                            <div style={{ gridColumn: '1 / -1', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                              <label>Document date <input type="date" aria-label="AP document date" value={item.invoiceDate || ''} onChange={e => updatePayable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
+                              <label>Due date <input type="date" aria-label="AP due date" value={item.dueDate || ''} onChange={e => updatePayable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
+                              <select aria-label="AP posting account" value={item.postingAccount || ''} onChange={e => updatePayable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
+                                <option value="">Schedule only (no posting)</option>
+                                {[...invoiceAccounts.AP].map(code => <option key={code} value={code}>{postingAccounts[code]}</option>)}
+                              </select>
+                            </div>
                           </div>
                         );
                       })}
@@ -13011,7 +12786,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     <span>{l}</span><span style={{ fontWeight: 600 }}>{v}</span>
                   </div>
                 ))}
-                <button onClick={run} disabled={!txs.length || busy} style={{ width: '100%', marginTop: 16, padding: '12px', background: txs.length ? 'linear-gradient(135deg, #8b5cf6, #7c3aed)' : 'rgba(75,85,99,0.3)', border: 'none', borderRadius: 8, color: '#fff', fontSize: 14, fontWeight: 700, cursor: txs.length ? 'pointer' : 'not-allowed' }}>
+                <button onClick={run} disabled={!hasLedgerInput || busy} style={{ width: '100%', marginTop: 16, padding: '12px', background: hasLedgerInput ? 'linear-gradient(135deg, #8b5cf6, #7c3aed)' : 'rgba(75,85,99,0.3)', border: 'none', borderRadius: 8, color: '#fff', fontSize: 14, fontWeight: 700, cursor: hasLedgerInput ? 'pointer' : 'not-allowed' }}>
                   {busy ? '⚙️ Processing...' : '🚀 Generate FS'}
                 </button>
               </div>
@@ -13029,11 +12804,17 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                 <span style={{ fontWeight: 700, fontSize: 14 }}>Journal Entries</span>
                 <span style={{ background: 'rgba(52,211,153,0.2)', color: '#34d399', padding: '2px 8px', borderRadius: 8, fontSize: 10, fontWeight: 600 }}>{res.jes.length}</span>
                 <span style={{ fontSize: 9, color: '#6b7280' }}>
-                  (Bank: {res.jes.filter(j => j.source !== 'Cash').length} | Cash: {res.jes.filter(j => j.source === 'Cash').length})
+                  (Bank: {res.jes.filter(j => j.documentType === 'BT').length} | Cash: {res.jes.filter(j => j.source === 'Cash').length} | Other: {res.jes.filter(j => !j.documentType).length})
                 </span>
               </div>
               <button onClick={goNext} style={nextBtnStyle}>Trial Balance →</button>
             </div>
+            {(res.postingIssues?.length > 0 || res.controlIssues?.length > 0) && <aside role="alert" style={{ margin: 12, padding: 12, color: '#fbbf24', border: '1px solid #a16207' }}>
+              <strong>Resolve these items before exporting statements</strong>
+              <ul>{res.postingIssues?.map((issue, i) => <li key={'p' + i}>{issue}</li>)}
+                {res.controlIssues?.map(({label, posted, expected}, i) => <li key={'c' + i}>{label}: trial balance {fmt(posted)}, schedule {fmt(expected)}.</li>)}
+              </ul>
+            </aside>}
             <div style={{ padding: 12, maxHeight: 450, overflowY: 'auto' }}>
               {res.jes.map((je, i) => (
                 <div key={i} style={{ marginBottom: 8, background: 'rgba(17,24,39,0.4)', borderRadius: 6, border: je.source === 'Cash' ? '1px solid rgba(251,191,36,0.3)' : '1px solid rgba(75,85,99,0.2)', overflow: 'hidden' }}>
@@ -13042,7 +12823,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                       <span style={{ background: 'rgba(99,102,241,0.2)', color: '#a5b4fc', padding: '1px 5px', borderRadius: 3, fontSize: 8, fontFamily: 'monospace' }}>JE-{String(i + 1).padStart(3, '0')}</span>
                       {je.ref && <span style={{ background: 'rgba(251,191,36,0.2)', color: '#fbbf24', padding: '1px 5px', borderRadius: 3, fontSize: 8 }}>{je.ref}</span>}
                       <span style={{ color: '#9ca3af', fontSize: 9 }}>{je.date}</span>
-                      <span style={{ background: je.source === 'Cash' ? 'rgba(251,191,36,0.2)' : 'rgba(99,102,241,0.1)', color: je.source === 'Cash' ? '#fbbf24' : '#6b7280', padding: '1px 4px', borderRadius: 3, fontSize: 8 }}>{je.source === 'Cash' ? '💵 Cash' : `🏦 ${je.bank}`}</span>
+                      <span style={{ background: je.source === 'Cash' ? 'rgba(251,191,36,0.2)' : 'rgba(99,102,241,0.1)', color: je.source === 'Cash' ? '#fbbf24' : '#6b7280', padding: '1px 4px', borderRadius: 3, fontSize: 8 }}>{je.source === 'Cash' ? '💵 Cash' : je.documentType === 'BT' ? `🏦 ${je.bank}` : je.source}</span>
                       <span>{je.desc.substring(0, 35)}</span>
                     </div>
                     <span style={{ background: 'rgba(139,92,246,0.2)', color: '#c4b5fd', padding: '1px 6px', borderRadius: 3, fontSize: 8, fontWeight: 600 }}>{je.cls}</span>
@@ -14142,7 +13923,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
               <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
                 <div style={{ padding: '12px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', background: 'linear-gradient(135deg, rgba(251,191,36,0.1), rgba(245,158,11,0.1))' }}>
                   <div style={{ fontWeight: 700, fontSize: 14 }}>{companyName || 'Company Name'}</div>
-                  <div style={{ fontWeight: 600, fontSize: 12, color: '#fbbf24', marginTop: 2 }}>💵 Draft Tax Computation • review before filing</div>
+                  <div style={{ fontWeight: 600, fontSize: 12, color: '#fbbf24', marginTop: 2 }}>💵 {reportsCurrent ? 'Draft Tax Computation • review before filing' : 'Tax preview • statements not updated'}</div>
                   <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>Year of Assessment {currentYear} • {config?.taxInfo}</div>
                 </div>
                 <div style={{ padding: 16, maxHeight: 600, overflowY: 'auto' }}>
@@ -14232,14 +14013,14 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                     <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 12px', fontSize: 11, background: 'rgba(248,113,113,0.1)', borderRadius: 6, marginTop: 8, fontWeight: 600 }}>
                       <span>Total Add Back</span>
                       <span style={{ fontFamily: 'monospace', color: '#f87171' }}>
-                        {fmt(computeTotalAddBack())}
+                        {fmt(computeTotalAddBack(res.is.dep || 0))}
                       </span>
                     </div>
                   </div>
                   
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 12px', fontSize: 12, background: 'rgba(99,102,241,0.1)', borderRadius: 6, marginBottom: 8 }}>
                     <span style={{ fontWeight: 600 }}>Adjusted Profit</span>
-                    <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{fmt(res.is.pbt + computeTotalAddBack())}</span>
+                    <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{fmt(res.is.pbt + computeTotalAddBack(res.is.dep || 0))}</span>
                   </div>
                   
                   <div style={{ ...sectionTitle, marginTop: 12 }}>
@@ -14322,7 +14103,7 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                   )}
                   
                   {(() => {
-                    const taxDetail = calculateTaxDetailed(res.is.pbt);
+                    const taxDetail = calculateTaxDetailed(res.is.pbt, res.is.dep || 0, res.is.oi || 0);
                     
                     return (
                       <>

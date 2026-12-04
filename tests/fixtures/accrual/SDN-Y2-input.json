@@ -1,0 +1,701 @@
+{
+  "version": "2.1",
+  "savedAt": "2026-12-04T10:24:11.351Z",
+  "companyName": "Sdn Bhd UAT 2025",
+  "companyRegNo": "SYNTHETIC",
+  "companyType": "SDN_BHD",
+  "accountingStandard": "MPERS",
+  "financialYearEnd": "12",
+  "currentYear": 2025,
+  "priorFSYear": 2024,
+  "isNewCompany": false,
+  "incorporationDate": "2024-01-01",
+  "reportingPeriodStart": "",
+  "reportingPeriodEnd": "",
+  "paidUpCapital": 100000,
+  "grossBusinessIncome": 150000,
+  "smeQualified": true,
+  "smeReview": {
+    "confirmed": true,
+    "incorporatedResident": true,
+    "groupCleared": true,
+    "foreignOwnership": 0,
+    "assessmentYear": 2025
+  },
+  "enterpriseTaxProfile": "unconfirmed",
+  "priorISItems": [
+    {
+      "id": "SALES",
+      "label": "Sales Revenue",
+      "value": "120000",
+      "type": "revenue",
+      "section": "revenue"
+    },
+    {
+      "id": "SERVICE_REVENUE",
+      "label": "Service Revenue",
+      "value": "0",
+      "type": "revenue",
+      "section": "revenue"
+    },
+    {
+      "id": "PURCHASE",
+      "label": "Purchases",
+      "value": "30000",
+      "type": "cogs",
+      "section": "cost_of_sales"
+    },
+    {
+      "id": "FREIGHT_IN",
+      "label": "Freight & Delivery",
+      "value": "0",
+      "type": "cogs",
+      "section": "cost_of_sales"
+    },
+    {
+      "id": "DIRECT_COSTS",
+      "label": "Direct Costs",
+      "value": "0",
+      "type": "cogs",
+      "section": "cost_of_sales"
+    },
+    {
+      "id": "SALARY",
+      "label": "Staff Costs",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Staff"
+    },
+    {
+      "id": "EPF",
+      "label": "EPF Contribution",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Staff"
+    },
+    {
+      "id": "SOCSO",
+      "label": "SOCSO/EIS",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Staff"
+    },
+    {
+      "id": "HRDF",
+      "label": "HRDF Levy",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Staff"
+    },
+    {
+      "id": "RENT",
+      "label": "Rental",
+      "value": "27000",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Premises"
+    },
+    {
+      "id": "UTILITIES",
+      "label": "Utilities",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Premises"
+    },
+    {
+      "id": "TELEPHONE",
+      "label": "Telephone & Internet",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Premises"
+    },
+    {
+      "id": "ADVERTISING",
+      "label": "Advertising & Marketing",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Marketing"
+    },
+    {
+      "id": "ENTERTAINMENT",
+      "label": "Entertainment",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Marketing"
+    },
+    {
+      "id": "TRAVEL",
+      "label": "Travelling",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Marketing"
+    },
+    {
+      "id": "PROFESSIONAL_FEE",
+      "label": "Professional Fees",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Professional"
+    },
+    {
+      "id": "AUDIT_FEE",
+      "label": "Audit Fee",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Professional"
+    },
+    {
+      "id": "DIRECTOR_FEE",
+      "label": "Director Fee",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Staff"
+    },
+    {
+      "id": "LICENSE_FEE",
+      "label": "License & Subscriptions",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Professional"
+    },
+    {
+      "id": "INSURANCE",
+      "label": "Insurance",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Professional"
+    },
+    {
+      "id": "OFFICE_SUPPLIES",
+      "label": "Office Supplies",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Office"
+    },
+    {
+      "id": "REPAIR_MAINTENANCE",
+      "label": "Repairs & Maintenance",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Office"
+    },
+    {
+      "id": "CLEANING",
+      "label": "Cleaning",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Office"
+    },
+    {
+      "id": "DEPRECIATION",
+      "label": "Depreciation",
+      "value": "4000",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Other"
+    },
+    {
+      "id": "BAD_DEBT",
+      "label": "Bad Debts",
+      "value": "0",
+      "type": "expense",
+      "section": "operating_expenses",
+      "group": "Other"
+    },
+    {
+      "id": "INTEREST_INC",
+      "label": "Interest Income",
+      "value": "0",
+      "type": "other_income",
+      "section": "other_income"
+    },
+    {
+      "id": "DIVIDEND_INC",
+      "label": "Dividend Income",
+      "value": "0",
+      "type": "other_income",
+      "section": "other_income"
+    },
+    {
+      "id": "RENTAL_INC",
+      "label": "Rental Income",
+      "value": "0",
+      "type": "other_income",
+      "section": "other_income"
+    },
+    {
+      "id": "OTHER_INCOME",
+      "label": "Other Income",
+      "value": "0",
+      "type": "other_income",
+      "section": "other_income"
+    },
+    {
+      "id": "FOREX_LOSS",
+      "label": "Forex Loss",
+      "value": "0",
+      "type": "other_expense",
+      "section": "other_expenses"
+    },
+    {
+      "id": "OTHER_EXPENSE",
+      "label": "Other Expenses",
+      "value": "0",
+      "type": "other_expense",
+      "section": "other_expenses"
+    },
+    {
+      "id": "BANK_CHARGES",
+      "label": "Bank Charges",
+      "value": "0",
+      "type": "finance",
+      "section": "finance_costs"
+    },
+    {
+      "id": "INTEREST_EXP",
+      "label": "Interest Expense",
+      "value": "3000",
+      "type": "finance",
+      "section": "finance_costs"
+    },
+    {
+      "id": "TAX_EXPENSE",
+      "label": "Tax Expense",
+      "value": "7200",
+      "type": "tax",
+      "section": "tax"
+    }
+  ],
+  "priorBSItems": [
+    {
+      "id": "PPE_COST",
+      "label": "PPE - At Cost",
+      "value": "40000",
+      "type": "nca",
+      "section": "non_current_assets",
+      "isContra": false,
+      "isGross": true
+    },
+    {
+      "id": "PPE_ACC_DEP",
+      "label": "PPE - Accumulated Depreciation",
+      "value": "4000",
+      "type": "nca",
+      "section": "non_current_assets",
+      "isContra": true,
+      "isGross": false
+    },
+    {
+      "id": "INTANGIBLES",
+      "label": "Intangible Assets",
+      "value": "0",
+      "type": "nca",
+      "section": "non_current_assets",
+      "isContra": false,
+      "isGross": false
+    },
+    {
+      "id": "INVESTMENTS",
+      "label": "Investments",
+      "value": "0",
+      "type": "nca",
+      "section": "non_current_assets",
+      "isContra": false,
+      "isGross": false
+    },
+    {
+      "id": "INVENTORY",
+      "label": "Inventory",
+      "value": "10000",
+      "type": "ca",
+      "section": "current_assets"
+    },
+    {
+      "id": "TRADE_RECEIVABLES",
+      "label": "Trade Receivables",
+      "value": "20000",
+      "type": "ca",
+      "section": "current_assets"
+    },
+    {
+      "id": "OTHER_RECEIVABLES",
+      "label": "Other Receivables",
+      "value": "0",
+      "type": "ca",
+      "section": "current_assets"
+    },
+    {
+      "id": "TAX_PREPAID",
+      "label": "Tax Prepaid",
+      "value": "0",
+      "type": "ca",
+      "section": "current_assets"
+    },
+    {
+      "id": "CASH_BANK",
+      "label": "Cash & Bank",
+      "value": "145000",
+      "type": "ca",
+      "section": "current_assets"
+    },
+    {
+      "id": "LONG_TERM_LOAN",
+      "label": "Long Term Borrowings",
+      "value": "0",
+      "type": "ncl",
+      "section": "non_current_liabilities"
+    },
+    {
+      "id": "DEFERRED_TAX",
+      "label": "Deferred Tax",
+      "value": "0",
+      "type": "ncl",
+      "section": "non_current_liabilities"
+    },
+    {
+      "id": "SHORT_TERM_LOAN",
+      "label": "Short Term Borrowings",
+      "value": "50000",
+      "type": "cl",
+      "section": "current_liabilities"
+    },
+    {
+      "id": "TRADE_PAYABLES",
+      "label": "Trade Payables",
+      "value": "5000",
+      "type": "cl",
+      "section": "current_liabilities"
+    },
+    {
+      "id": "OTHER_PAYABLES",
+      "label": "Other Payables",
+      "value": "0",
+      "type": "cl",
+      "section": "current_liabilities"
+    },
+    {
+      "id": "TAX_PAYABLE",
+      "label": "Tax Payable",
+      "value": "7200",
+      "type": "cl",
+      "section": "current_liabilities"
+    },
+    {
+      "id": "GST_SST_PAYABLE",
+      "label": "GST/SST Payable",
+      "value": "0",
+      "type": "cl",
+      "section": "current_liabilities"
+    },
+    {
+      "id": "SHARE_CAPITAL",
+      "label": "Share Capital",
+      "value": "100000",
+      "type": "equity",
+      "section": "equity"
+    },
+    {
+      "id": "RETAINED_PROFITS",
+      "label": "Retained Profits",
+      "value": "48800",
+      "type": "equity",
+      "section": "equity"
+    }
+  ],
+  "banks": [
+    {
+      "id": "uat",
+      "name": "UAT Bank",
+      "accNo": "SYNTHETIC"
+    }
+  ],
+  "bankStatements": {
+    "uat": {}
+  },
+  "txs": [
+    {
+      "id": "bank-01-06",
+      "date": "2025-01-06",
+      "description": "Customer A: settle prior-year receivable",
+      "amount": 20000,
+      "classification": "RECEIPT_DEBTOR",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Jan"
+    },
+    {
+      "id": "bank-01-08",
+      "date": "2025-01-08",
+      "description": "Supplier A: pay prior-year rent creditor",
+      "amount": -5000,
+      "classification": "PAY_SUPPLIER",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Jan"
+    },
+    {
+      "id": "bank-05-01",
+      "date": "2025-05-01",
+      "description": "Cash sales this year",
+      "amount": 120000,
+      "classification": "SALES",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "May"
+    },
+    {
+      "id": "bank-07-01",
+      "date": "2025-07-01",
+      "description": "Supplier B: settle part of this year’s stock invoice",
+      "amount": -48000,
+      "classification": "PAY_SUPPLIER",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Jul"
+    },
+    {
+      "id": "bank-08-01",
+      "date": "2025-08-01",
+      "description": "Rent paid",
+      "amount": -30000,
+      "classification": "RENT",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Aug"
+    },
+    {
+      "id": "bank-09-01",
+      "date": "2025-09-01",
+      "description": "Bank interest paid",
+      "amount": -4000,
+      "classification": "INTEREST_EXP",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Sep"
+    },
+    {
+      "id": "bank-10-01",
+      "date": "2025-10-01",
+      "description": "Loan principal repayment",
+      "amount": -10000,
+      "classification": "LOAN_REPAY_ST",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Oct"
+    },
+    {
+      "id": "bank-12-01",
+      "date": "2025-12-01",
+      "description": "Settlement of prior-year corporate income tax",
+      "amount": -7200,
+      "classification": "TAX_PAYMENT",
+      "bankId": "uat",
+      "bankAccount": "UAT Bank",
+      "source": "Bank",
+      "month": "Dec"
+    }
+  ],
+  "cashTxs": [],
+  "ob": {
+    "bank_uat_bank": 145000,
+    "inventory": 10000,
+    "trade_receivables": 20000,
+    "fixed_asset": 40000,
+    "accumulated_depreciation": -4000,
+    "trade_payables": -5000,
+    "short_term_loan": -50000,
+    "capital": -100000,
+    "retained_profits": -48800,
+    "tax_payable": -7200
+  },
+  "ppeRegister": [
+    {
+      "id": "ppe-1",
+      "assetId": "QA-OFFICE-01",
+      "description": "Office desks and fixtures; acquired and used Jan 2024",
+      "category": "OFFICE_EQUIPMENT",
+      "taxCategory": "OFFICE_EQUIPMENT",
+      "cost": 40000,
+      "residualValue": 0,
+      "accDepBF": 4000,
+      "acquisitionDate": "2024-01-03",
+      "firstUseDate": "2024-01-03",
+      "confirmedBasisEnd": "2025-12-31",
+      "qualifyingCost": 40000,
+      "disposed": false,
+      "disposalDate": "",
+      "includeForCA": true,
+      "openingTaxResidual": 28000
+    }
+  ],
+  "inventoryLedger": [
+    {
+      "id": "stock-1",
+      "itemCode": "STOCK",
+      "description": "Closing count at cost",
+      "qty": 120,
+      "unitCost": 100,
+      "category": "Finished Goods"
+    }
+  ],
+  "tradeReceivables": [
+    {
+      "id": "AR1",
+      "customerName": "Customer A",
+      "invoiceNo": "AR-01",
+      "invoiceDate": "2024-12-01",
+      "dueDate": "2024-12-31",
+      "amount": 20000,
+      "paid": 20000
+    },
+    {
+      "id": "AR2",
+      "customerName": "Customer B",
+      "invoiceNo": "AR-02",
+      "invoiceDate": "2025-11-01",
+      "dueDate": "2025-12-01",
+      "amount": 30000,
+      "paid": 0,
+      "postingAccount": "sales"
+    }
+  ],
+  "tradePayables": [
+    {
+      "id": "AP1",
+      "supplierName": "Supplier A",
+      "invoiceNo": "AP-01",
+      "invoiceDate": "2024-12-01",
+      "dueDate": "2024-12-31",
+      "amount": 5000,
+      "paid": 5000
+    },
+    {
+      "id": "AP2",
+      "supplierName": "Supplier B",
+      "invoiceNo": "AP-02",
+      "invoiceDate": "2025-06-01",
+      "dueDate": "2025-07-01",
+      "amount": 60000,
+      "paid": 48000,
+      "postingAccount": "purchase"
+    }
+  ],
+  "otherDebtors": [],
+  "otherCreditors": [],
+  "cashBankLedger": [
+    {
+      "id": "cash-1",
+      "accountName": "UAT Current",
+      "bankName": "UAT Bank",
+      "accountNo": "SYNTHETIC",
+      "openingBalance": 145000,
+      "closingBalance": 180800,
+      "reconciled": true
+    }
+  ],
+  "shortTermBorrowings": [
+    {
+      "id": "loan-1",
+      "lender": "UAT Bank",
+      "loanType": "SHORT_TERM_LOAN",
+      "loanNo": "SYN-01",
+      "openingBalance": 50000,
+      "drawdown": 0,
+      "repayment": 10000,
+      "interestRate": 0,
+      "closingBalance": 40000
+    }
+  ],
+  "longTermBorrowings": [],
+  "caScheduleItems": [],
+  "effectiveTaxYear": 2025,
+  "taxSettings": {
+    "sdnBhd": {
+      "tier1Limit": 150000,
+      "tier1Rate": 15,
+      "tier2Limit": 450000,
+      "tier2Rate": 17,
+      "tier3Rate": 24
+    },
+    "nonSmeRate": 24,
+    "enterprise": {
+      "brackets": [
+        {
+          "limit": 5000,
+          "rate": 0
+        },
+        {
+          "limit": 15000,
+          "rate": 1
+        },
+        {
+          "limit": 15000,
+          "rate": 3
+        },
+        {
+          "limit": 15000,
+          "rate": 6
+        },
+        {
+          "limit": 20000,
+          "rate": 11
+        },
+        {
+          "limit": 30000,
+          "rate": 19
+        },
+        {
+          "limit": 300000,
+          "rate": 25
+        },
+        {
+          "limit": 200000,
+          "rate": 26
+        },
+        {
+          "limit": 1400000,
+          "rate": 28
+        },
+        {
+          "limit": null,
+          "rate": 30
+        }
+      ]
+    },
+    "berhad": {
+      "rate": 24
+    },
+    "corporateDeductions": {},
+    "personalDeductions": {
+      "selfRelief": 0
+    },
+    "addBackExpenses": {},
+    "taxRebates": {}
+  },
+  "fsSnapshots": [],
+  "adjustmentLog": []
+}
