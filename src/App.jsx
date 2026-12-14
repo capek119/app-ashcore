@@ -5322,23 +5322,21 @@ export default function App() {
     exportData(data, headers, `PPE_Register_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'PPE Register', format);
   };
 
+  const inventoryExportRows = () => {
+    const headers = ['GL Code', 'Item Code', 'Description', 'Category', 'Quantity', 'Unit Cost (RM)', 'Total Value (RM)', 'Location'];
+    const data = inventoryLedger.map((item, i) => {
+      const qty = parseFloat(item.qty) || 0;
+      const unitCost = parseFloat(item.unitCost) || 0;
+      return ['1500', item.itemCode || item.code || `INV-${String(i + 1).padStart(3, '0')}`, item.description,
+        item.category || 'General', qty, unitCost, qty * unitCost, item.location || '-'];
+    });
+    data.push(['', '', 'TOTAL', '', '', '', subledgerTotals.inventory, '']);
+    return { headers, data };
+  };
+
   // Export Inventory Ledger
   const exportInventoryLedger = (format = 'xlsx') => {
-    const headers = ['GL Code', 'Item Code', 'Description', 'Category', 'Quantity', 'Unit Cost (RM)', 'Total Value (RM)', 'Location'];
-    const data = inventoryLedger.map((item, i) => [
-      '1500',
-      item.code || `INV-${String(i + 1).padStart(3, '0')}`,
-      item.description,
-      item.category || 'General',
-      parseFloat(item.qty) || 0,
-      parseFloat(item.unitCost) || 0,
-      parseFloat(item.totalValue) || 0,
-      item.location || '-'
-    ]);
-    
-    const totalValue = data.reduce((sum, row) => sum + (parseFloat(row[6]) || 0), 0);
-    data.push(['', '', 'TOTAL', '', '', '', totalValue, '']);
-    
+    const { headers, data } = inventoryExportRows();
     exportData(data, headers, `Inventory_Ledger_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Inventory', format);
   };
 
@@ -5479,12 +5477,11 @@ export default function App() {
     const ppeWs = XLSX.utils.aoa_to_sheet([ppeHeaders, ...ppeData]);
     XLSX.utils.book_append_sheet(wb, ppeWs, 'PPE Register');
     
-    // Inventory
-    const invHeaders = ['GL Code', 'Item Code', 'Description', 'Category', 'Quantity', 'Unit Cost', 'Total Value', 'Location'];
-    const invData = inventoryLedger.map((item, i) => ['1500', item.code || `INV-${String(i + 1).padStart(3, '0')}`, item.description, item.category || 'General', parseFloat(item.qty) || 0, parseFloat(item.unitCost) || 0, parseFloat(item.totalValue) || 0, item.location || '-']);
+    // Use the same quantities, costs and totals as the standalone export.
+    const { headers: invHeaders, data: invData } = inventoryExportRows();
     const invWs = XLSX.utils.aoa_to_sheet([invHeaders, ...invData]);
     XLSX.utils.book_append_sheet(wb, invWs, 'Inventory');
-    
+
     // Trade Receivables
     const arHeaders = ['GL Code', 'Invoice No', 'Customer', 'Invoice Date', 'Due Date', 'Amount', 'Status', 'Aging'];
     const today = new Date();
@@ -7962,13 +7959,41 @@ export default function App() {
               .ac-switch button,.ac-ledgers .ac-link {padding:8px 12px;border:1px solid #414957;border-radius:7px;color:#dce1e9;background:#1c2330;font:inherit}
               .ac-switch button[aria-pressed=true] {background:#f9e0d3;color:#682b12;border-color:#efa783;font-weight:700}
               .ac-ledgers .ac-link {color:#ffc29d;padding:4px 9px}
-              .ac-ledgers .ac-panel {overflow:auto;margin:12px 0}
-              .ac-panel>div {min-width:740px}
-              .ac-panel input,.ac-panel select,.ac-panel span,.ac-panel button {font-size:12px!important}
-              .ac-panel input,.ac-panel select {min-width:0;padding:7px 5px!important;box-sizing:border-box}
-              .ac-panel [style*="max-height"] {max-height:60vh!important}
+              .ac-ledgers,.ac-panel,.ac-panel-frame {min-width:0;max-width:100%}
+              .ac-ledgers .ac-panel {margin:14px 0 20px}
+              .ac-panel .ac-panel-frame {background:#171e29!important;border:1px solid #374253!important;border-radius:10px!important}
+              .ac-panel .ac-panel-frame>header {display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 16px!important;border-bottom:1px solid #374253!important}
+              .ac-panel header h3 {margin:0;font-size:16px;font-weight:650}
+              .ac-panel header small {color:#b7c2d2;font-size:12px;font-weight:500}
+              .ac-panel header button {background:#f9e0d3!important;color:#682b12!important;border-radius:6px!important;font-size:13px!important;font-weight:650;padding:7px 12px!important}
+              .ac-panel .ac-table-wrap {overflow:auto!important;max-height:clamp(250px,65vh,700px)!important;padding:0 0 8px!important;scroll-padding-top:54px}
+              .ac-panel .ac-table-wrap:focus-visible {outline:2px solid #efa783;outline-offset:-2px}
+              .ac-panel .ac-table-wrap>div:first-child:not(.ac-head):not(.ac-row) {color:#b7c2d2!important;font-size:13px!important}
+              .ac-panel .ac-head,.ac-panel .ac-row,.ac-panel .ac-total {box-sizing:border-box;width:100%;min-width:var(--ledger-width);gap:10px!important;padding:9px 14px!important;margin:0!important;border-radius:0!important;font-size:13px!important;align-items:center}
+              .ac-panel .ac-head {position:sticky;top:0;z-index:1;color:#dbe3ef!important;background:#293546!important;border-bottom:1px solid #465367;min-height:42px;font-weight:650!important}
+              .ac-panel .ac-row {background:#171e29!important;border-bottom:1px solid #303c4d!important;color:#e7edf6;min-height:47px}
+              .ac-panel .ac-row:nth-child(even) {background:#1e2735!important}
+              .ac-panel .ac-row:focus-within {background:#263346!important}
+              .ac-panel .ac-total {background:#293546!important;color:#f0f4fa;min-height:42px;border-top:1px solid #465367}
+              .ac-panel .ac-head>*,.ac-panel .ac-row>*,.ac-panel .ac-total>* {min-width:0;overflow-wrap:anywhere}
+              .ac-panel[data-numbers="5-10"] :is(.ac-head,.ac-row,.ac-total)>:nth-child(n+5):nth-child(-n+10),
+              .ac-panel[data-numbers="4-6"] :is(.ac-head,.ac-row,.ac-total)>:nth-child(n+4):nth-child(-n+6),
+              .ac-panel[data-numbers="3-5"] :is(.ac-head,.ac-row,.ac-total)>:nth-child(n+3):nth-child(-n+5),
+              .ac-panel[data-numbers="3-3"] :is(.ac-head,.ac-row,.ac-total)>:nth-child(n+3):nth-child(-n+3),
+              .ac-panel[data-numbers="2-4"] :is(.ac-head,.ac-row,.ac-total)>:nth-child(n+2):nth-child(-n+4) {text-align:right;font-variant-numeric:tabular-nums}
+              .ac-panel :is(.ac-row,.ac-total) span[style*="monospace"] {font-variant-numeric:tabular-nums}
+              .ac-panel input:not([type=checkbox]),.ac-panel select {min-width:0;width:100%;padding:7px 8px!important;box-sizing:border-box;font:inherit;font-size:13px!important}
+              .ac-panel .ac-row>span {font-size:13px!important}
+              .ac-panel .ac-row>button {min-height:28px;min-width:28px;display:grid;place-items:center;padding:0;font-size:15px!important}
+              .ac-panel .ac-detail {grid-column:1/-1;color:#cbd5e1;font-size:12px}
+              .ac-panel .ac-detail summary {cursor:pointer;width:fit-content}
+              .ac-panel .ac-detail>div {display:grid;grid-template-columns:repeat(2,minmax(130px,155px)) minmax(185px,260px);gap:10px;margin-top:8px}
+              .ac-panel .ac-adjustment {color:#fcd58a!important;background:#29281f!important}
+              .ac-ledgers .ac-recon {overflow:auto;max-height:65vh;scroll-padding-top:48px;border:1px solid #374253;border-radius:9px}
               .ac-ledgers table {min-width:700px}
-              .ac-ledgers td,.ac-ledgers th {padding:10px!important;font-size:12px;font-variant-numeric:tabular-nums}
+              .ac-ledgers td,.ac-ledgers th {padding:10px 14px!important;font-size:13px;font-variant-numeric:tabular-nums}
+              .ac-ledgers thead th {position:sticky;top:0;background:#293546;color:#dbe3ef;z-index:1}
+              .ac-ledgers tbody tr:nth-child(even) {background:#1e2735}
               .ac-panel input:invalid {outline:2px solid #f59e0b}
               .ac-ledgers label {display:grid;gap:5px;min-width:0}
               .ac-ledgers label>* {width:100%;box-sizing:border-box}
@@ -8047,7 +8072,7 @@ export default function App() {
             <section aria-label="Subledger roll-forward" style={{ marginTop:16, padding:16, border:'1px solid #4b5563',borderRadius:10 }}>
               <div style={{fontWeight:700,marginBottom:8}}>Reconciliation · select an account to open its register</div>
               {!reportsCurrent ? <p style={{fontSize:11}}>Generate or regenerate statements to compare schedules with the posted closing trial balance.</p> :
-                <div style={{overflowX:'auto'}}><table style={{width:'100%',borderCollapse:'collapse',fontSize:11}}>
+                <div className="ac-recon" tabIndex={0} role="region" aria-label="General ledger comparison"><table style={{width:'100%',borderCollapse:'collapse',fontSize:11}}>
                   <thead><tr>{['Account','GL opening','GL net movement','GL closing','Schedule closing','Difference'].map(x=><th key={x} style={{padding:6,textAlign:x==='Account'?'left':'right'}}>{x}</th>)}</tr></thead>
                   <tbody>{(res.controlChecks || []).map(({label,accounts,expected,sign})=>{
                     const hit=res.tb.filter(row=>accounts.includes(row.acc));
@@ -8142,33 +8167,33 @@ export default function App() {
             
 
               {/* PPE Register - V9 Enhanced with Asset ID, Acquisition Date, CA Toggle, Disposal */}
-            {register==='Fixed assets' && <div className="ac-panel">
-              <div style={{minWidth:1160, background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden', gridColumn: 'span 2' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            {register==='Fixed assets' && <div className="ac-panel" data-numbers="5-10" style={{'--ledger-width':'1150px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                    <span style={{ fontWeight: 700, fontSize: 13 }}>🏭 PPE Register (Fixed Assets)</span>
+                    <h3>Fixed asset register <small>(RM)</small></h3>
 
                   </div>
                   <button onClick={addPPE} style={{ padding: '4px 10px', background: 'rgba(99,102,241,0.2)', border: 'none', borderRadius: 4, color: '#a5b4fc', fontSize: 10, cursor: 'pointer' }}>+ Add Asset</button>
-                </div>
-                <div style={{ padding: 12, overflowX: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Fixed assets table" tabIndex={0}>
                   {ppeRegister.filter(a => !a.disposed).length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No active assets registered. Click "+ Add Asset" to add.</div>
                   ) : (
                     <>
                       {/* V9 Enhanced Header */}
-                      <div style={{ display: 'grid', gridTemplateColumns: '96px minmax(130px,1fr) 120px 125px 100px 36px repeat(4,100px) 34px 26px', gap: 4, padding: '6px 8px', background: 'rgba(99,102,241,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4, minWidth: 800 }}>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '86px minmax(146px,1.6fr) minmax(119px,1fr) 120px 84px 36px repeat(4,minmax(82px,.75fr)) 34px 32px', gap: 4, padding: '6px 8px', background: 'rgba(99,102,241,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4, minWidth: 800 }}>
                         <span>Asset ID</span>
                         <span>Description</span>
                         <span>Category</span>
-                        <span>Acq Date</span>
+                        <span>Acquired on</span>
                         <span style={{ textAlign: 'right' }}>Cost</span>
                         <span style={{ textAlign: 'center' }}>Life</span>
-                        <span style={{ textAlign: 'right' }}>Acc B/F</span>
-                        <span style={{ textAlign: 'right' }}>Cur Dep</span>
-                        <span style={{ textAlign: 'right' }}>Acc C/F</span>
-                        <span style={{ textAlign: 'right' }}>NBV</span>
-                        <span style={{ textAlign: 'center' }}>CA?</span>
+                        <span style={{ textAlign: 'right' }}>Accum. dep. opening</span>
+                        <span style={{ textAlign: 'right' }}>Dep. this year</span>
+                        <span style={{ textAlign: 'right' }}>Accum. dep. closing</span>
+                        <span style={{ textAlign: 'right' }}>Net book value</span>
+                        <span style={{ textAlign: 'center' }}>CA</span>
                         <span></span>
                       </div>
                       {/* Active Assets */}
@@ -8178,7 +8203,7 @@ export default function App() {
                         const warnings = validatePpeAsset(item);
                         const hasWarning = warnings.length > 0;
                         return (
-                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '96px minmax(130px,1fr) 120px 125px 100px 36px repeat(4,100px) 34px 26px', gap: 4, padding: '4px 8px', background: hasWarning ? 'rgba(251,191,36,0.1)' : (i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)'), borderRadius: 4, alignItems: 'center', fontSize: 9, minWidth: 800, border: hasWarning ? '1px solid rgba(251,191,36,0.3)' : 'none' }}>
+                          <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '86px minmax(146px,1.6fr) minmax(119px,1fr) 120px 84px 36px repeat(4,minmax(82px,.75fr)) 34px 32px', gap: 4, padding: '4px 8px', background: hasWarning ? 'rgba(251,191,36,0.1)' : (i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)'), borderRadius: 4, alignItems: 'center', fontSize: 9, minWidth: 800, border: hasWarning ? '1px solid rgba(251,191,36,0.3)' : 'none' }}>
                             {/* Asset ID (read-only) */}
                             <span style={{ fontFamily: 'monospace', fontSize: 7, color: '#6b7280', overflow: 'hidden', textOverflow: 'ellipsis' }} title={item.assetId || 'Not assigned'}>{item.assetId ? item.assetId.slice(-12) : 'N/A'}</span>
                             {/* Description */}
@@ -8190,19 +8215,19 @@ export default function App() {
                               ))}
                             </select>
                             {/* Acquisition Date - V9 NEW */}
-                            <input type="date" value={item.acquisitionDate || ''} onChange={e => updatePPE(item.id, 'acquisitionDate', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 8 }} title={hasWarning ? warnings.join(', ') : 'Acquisition date'} />
+                            <input aria-label="Acquisition date" type="date" value={item.acquisitionDate || ''} onChange={e => updatePPE(item.id, 'acquisitionDate', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 8 }} title={hasWarning ? warnings.join(', ') : 'Acquisition date'} />
                             {/* Cost */}
-                            <input type="number" value={item.cost} onChange={e => updatePPE(item.id, 'cost', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input aria-label="Cost (RM)" type="number" value={item.cost} onChange={e => updatePPE(item.id, 'cost', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             {/* Life */}
                             <span style={{ textAlign: 'center', fontSize: 8, color: '#9ca3af' }}>{categoryInfo.years > 0 ? `${categoryInfo.years}y` : '-'}</span>
                             {/* Acc Dep B/F */}
-                            <input type="number" value={item.accDepBF} onChange={e => updatePPE(item.id, 'accDepBF', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input aria-label="Accumulated depreciation opening (RM)" type="number" value={item.accDepBF} onChange={e => updatePPE(item.id, 'accDepBF', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             {/* Current Dep */}
-                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#fbbf24', textAlign: 'right' }}>{dep.currentDep > 0 ? fmt(dep.currentDep).replace('MYR ', '') : '-'}</span>
+                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#fbbf24', textAlign: 'right' }}>{dep.currentDep > 0 ? fmt(dep.currentDep).replace(/^(?:MYR|RM)\s*/, '') : '-'}</span>
                             {/* Acc Dep C/F */}
-                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#f87171', textAlign: 'right' }}>{fmt(dep.accDepCF).replace('MYR ', '')}</span>
+                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#f87171', textAlign: 'right' }}>{fmt(dep.accDepCF).replace(/^(?:MYR|RM)\s*/, '')}</span>
                             {/* NBV */}
-                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#34d399', textAlign: 'right', fontWeight: 600 }}>{fmt(dep.nbv).replace('MYR ', '')}</span>
+                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#34d399', textAlign: 'right', fontWeight: 600 }}>{fmt(dep.nbv).replace(/^(?:MYR|RM)\s*/, '')}</span>
                             {/* CA Toggle - V9 NEW */}
                             <div style={{ textAlign: 'center' }}>
                               <input type="checkbox" checked={item.includeForCA !== false} onChange={e => updatePPE(item.id, 'includeForCA', e.target.checked)} style={{ cursor: 'pointer', width: 14, height: 14 }} title="Include in Capital Allowance calculation" />
@@ -8213,52 +8238,18 @@ export default function App() {
                         );
                       })}
                       
-                      {/* V9: Disposed Assets Section */}
-                      {ppeRegister.filter(a => a.disposed).length > 0 && (
-                        <details style={{ marginTop: 12, background: 'rgba(239,68,68,0.05)', borderRadius: 6, border: '1px solid rgba(239,68,68,0.2)' }}>
-                          <summary style={{ cursor: 'pointer', fontSize: 10, color: '#f87171', padding: '8px 12px', fontWeight: 600 }}>
-                            📦 Disposed Assets ({ppeRegister.filter(a => a.disposed).length}) - Click to expand
-                          </summary>
-                          <div style={{ padding: '8px 12px' }}>
-                            <div style={{ display: 'grid', gridTemplateColumns: '80px 1fr 100px 80px 70px 80px 30px', gap: 4, padding: '4px 8px', background: 'rgba(239,68,68,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                              <span>Asset ID</span>
-                              <span>Description</span>
-                              <span>Category</span>
-                              <span>Disposal Date</span>
-                              <span style={{ textAlign: 'right' }}>Cost</span>
-                              <span style={{ textAlign: 'right' }}>Proceeds</span>
-                              <span></span>
-                            </div>
-                            {ppeRegister.filter(a => a.disposed).map((item) => {
-                              const categoryInfo = PPE_CATEGORIES[item.category] || PPE_CATEGORIES['OFFICE_EQUIPMENT'];
-                              return (
-                                <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '80px 1fr 100px 80px 70px 80px 30px', gap: 4, padding: '4px 8px', background: 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9, marginBottom: 2, opacity: 0.8 }}>
-                                  <span style={{ fontFamily: 'monospace', fontSize: 7, color: '#6b7280' }}>{item.assetId ? item.assetId.slice(-12) : 'N/A'}</span>
-                                  <span style={{ textDecoration: 'line-through', color: '#9ca3af' }}>{item.description}</span>
-                                  <span style={{ color: '#9ca3af', fontSize: 8 }}>{categoryInfo.label}</span>
-                                  <input type="date" value={item.disposalDate || ''} onChange={e => updatePPE(item.id, 'disposalDate', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 8, background: 'rgba(239,68,68,0.1)' }} />
-                                  <span style={{ fontFamily: 'monospace', fontSize: 9, textAlign: 'right', color: '#9ca3af' }}>{fmt(parseFloat(item.cost) || 0).replace('MYR ', '')}</span>
-                                  <input type="number" value={item.disposalProceeds || 0} onChange={e => updatePPE(item.id, 'disposalProceeds', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '2px 4px', fontSize: 8, background: 'rgba(52,211,153,0.1)' }} title="Disposal proceeds" />
-                                  <button onClick={() => permanentlyDeletePPE(item.id)} style={{ width: 18, height: 18, background: 'rgba(239,68,68,0.3)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 10 }} title="Permanently delete">🗑</button>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </details>
-                      )}
-                      
                       {/* Totals Row */}
-                      <div style={{ display: 'grid', gridTemplateColumns: '96px minmax(130px,1fr) 120px 125px 100px 36px repeat(4,100px) 34px 26px', gap: 4, padding: '8px', background: 'rgba(99,102,241,0.15)', borderRadius: 4, marginTop: 8, fontSize: 9, fontWeight: 700, minWidth: 800 }}>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '86px minmax(146px,1.6fr) minmax(119px,1fr) 120px 84px 36px repeat(4,minmax(82px,.75fr)) 34px 32px', gap: 4, padding: '8px', background: 'rgba(99,102,241,0.15)', borderRadius: 4, marginTop: 8, fontSize: 9, fontWeight: 700, minWidth: 800 }}>
                         <span></span>
-                        <span>TOTAL (Active: {ppeRegister.filter(a => !a.disposed).length})</span>
+                        <span>Total (active: {ppeRegister.filter(a => !a.disposed).length})</span>
                         <span></span>
                         <span></span>
-                        <span style={{ fontFamily: 'monospace', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.cost).replace('MYR ', '')}</span>
+                        <span style={{ fontFamily: 'monospace', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.cost).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
-                        <span style={{ fontFamily: 'monospace', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.accDepBF).replace('MYR ', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#fbbf24', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.currentDep).replace('MYR ', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.accDepCF).replace('MYR ', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#34d399', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.nbv).replace('MYR ', '')}</span>
+                        <span style={{ fontFamily: 'monospace', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.accDepBF).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#fbbf24', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.currentDep).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.accDepCF).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#34d399', textAlign: 'right' }}>{fmt(subledgerTotals.ppe.nbv).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span style={{ fontSize: 8, textAlign: 'center', color: '#a5b4fc' }} title="Assets included for CA">{ppeRegister.filter(a => !a.disposed && a.includeForCA !== false).length}</span>
                         <span></span>
                       </div>
@@ -8284,11 +8275,11 @@ export default function App() {
                                 <div style={{ fontSize: 8, color: '#6b7280' }}>{data.count} asset(s) • {PPE_CATEGORIES[cat]?.years || 0}yr life</div>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 9 }}>
                                   <span style={{ color: '#9ca3af' }}>Dep:</span>
-                                  <span style={{ fontFamily: 'monospace', color: '#fbbf24' }}>{fmt(data.currentDep).replace('MYR ', '')}</span>
+                                  <span style={{ fontFamily: 'monospace', color: '#fbbf24' }}>{fmt(data.currentDep).replace(/^(?:MYR|RM)\s*/, '')}</span>
                                 </div>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9 }}>
                                   <span style={{ color: '#9ca3af' }}>NBV:</span>
-                                  <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(data.nbv).replace('MYR ', '')}</span>
+                                  <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(data.nbv).replace(/^(?:MYR|RM)\s*/, '')}</span>
                                 </div>
                               </div>
                             ));
@@ -8297,28 +8288,62 @@ export default function App() {
                       </div>
                     </>
                   )}
+                      {/* V9: Disposed Assets Section */}
+                      {ppeRegister.filter(a => a.disposed).length > 0 && (
+                        <details style={{ marginTop: 12, background: 'rgba(239,68,68,0.05)', borderRadius: 6, border: '1px solid rgba(239,68,68,0.2)' }}>
+                          <summary style={{ cursor: 'pointer', fontSize: 10, color: '#f87171', padding: '8px 12px', fontWeight: 600 }}>
+                            📦 Disposed Assets ({ppeRegister.filter(a => a.disposed).length}) - Click to expand
+                          </summary>
+                          <div style={{ padding: '8px 12px' }}>
+                            <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '110px minmax(165px,1fr) 150px 137px 110px 110px 32px', gap: 4, padding: '4px 8px', background: 'rgba(239,68,68,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                              <span>Asset ID</span>
+                              <span>Description</span>
+                              <span>Category</span>
+                              <span>Disposal Date</span>
+                              <span style={{ textAlign: 'right' }}>Cost</span>
+                              <span style={{ textAlign: 'right' }}>Proceeds</span>
+                              <span></span>
+                            </div>
+                            {ppeRegister.filter(a => a.disposed).map((item) => {
+                              const categoryInfo = PPE_CATEGORIES[item.category] || PPE_CATEGORIES['OFFICE_EQUIPMENT'];
+                              return (
+                                <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '110px minmax(165px,1fr) 150px 137px 110px 110px 32px', gap: 4, padding: '4px 8px', background: 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9, marginBottom: 2, opacity: 0.8 }}>
+                                  <span style={{ fontFamily: 'monospace', fontSize: 7, color: '#6b7280' }}>{item.assetId ? item.assetId.slice(-12) : 'N/A'}</span>
+                                  <span style={{ textDecoration: 'line-through', color: '#9ca3af' }}>{item.description}</span>
+                                  <span style={{ color: '#9ca3af', fontSize: 8 }}>{categoryInfo.label}</span>
+                                  <input type="date" value={item.disposalDate || ''} onChange={e => updatePPE(item.id, 'disposalDate', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 8, background: 'rgba(239,68,68,0.1)' }} />
+                                  <span style={{ fontFamily: 'monospace', fontSize: 9, textAlign: 'right', color: '#9ca3af' }}>{fmt(parseFloat(item.cost) || 0).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                                  <input type="number" value={item.disposalProceeds || 0} onChange={e => updatePPE(item.id, 'disposalProceeds', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '2px 4px', fontSize: 8, background: 'rgba(52,211,153,0.1)' }} title="Disposal proceeds" />
+                                  <button onClick={() => permanentlyDeletePPE(item.id)} style={{ width: 18, height: 18, background: 'rgba(239,68,68,0.3)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 10 }} title="Permanently delete">🗑</button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </details>
+                      )}
+
                 </div>
               </div> </div>}
               
               {/* Inventory Ledger */}
-            {register==='Inventory' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>📦 Inventory Ledger</span>
+            {register==='Inventory' && <div className="ac-panel" data-numbers="4-6" style={{'--ledger-width':'760px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Inventory Ledger</h3>
                   <button onClick={addInventoryItem} style={{ padding: '4px 10px', background: 'rgba(52,211,153,0.2)', border: 'none', borderRadius: 4, color: '#34d399', fontSize: 10, cursor: 'pointer' }}>+ Add Item</button>
-                </div>
-                <div style={{ padding: 12, maxHeight: 280, overflowY: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Inventory table" tabIndex={0}>
                   {inventoryLedger.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No inventory items. Click "+ Add Item" to add.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '90px 1fr 135px 75px 90px 110px 26px', gap: 4, padding: '4px 6px', background: 'rgba(52,211,153,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Code</span><span>Description</span><span>Category</span><span>Qty</span><span>Unit Cost</span><span>Total</span><span></span>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '90px 1fr 135px 75px 90px 110px 26px', gap: 4, padding: '4px 6px', background: 'rgba(52,211,153,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                        <span>Code</span><span>Description</span><span>Category</span><span>Quantity</span><span>Unit cost (RM)</span><span>Value (RM)</span><span></span>
                       </div>
                       {inventoryLedger.map((item, i) => {
                         const total = (parseFloat(item.qty) || 0) * (parseFloat(item.unitCost) || 0);
                         return (
-                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '90px 1fr 135px 75px 90px 110px 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                          <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '90px 1fr 135px 75px 90px 110px 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                             <input value={item.itemCode} onChange={e => updateInventoryItem(item.id, 'itemCode', e.target.value)} placeholder="SKU" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
                             <input value={item.description} onChange={e => updateInventoryItem(item.id, 'description', e.target.value)} placeholder="Item name" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
                             <select aria-label="Inventory category" value={item.category || ''} onChange={e => updateInventoryItem(item.id, 'category', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 9 }}>
@@ -8330,16 +8355,16 @@ export default function App() {
                               <option value="CONSUMABLES">Consumables</option>
                               {item.category && !['MERCHANDISE','RAW_MATERIALS','WORK_IN_PROGRESS','FINISHED_GOODS','CONSUMABLES'].includes(item.category) && <option value={item.category}>{item.category}</option>}
                             </select>
-                            <input type="number" min="0" step="any" value={item.qty} onChange={e => updateInventoryItem(item.id, 'qty', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <input type="number" min="0" step="any" value={item.unitCost} onChange={e => updateInventoryItem(item.id, 'unitCost', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#34d399' }}>{fmt(total).replace('MYR', '')}</span>
-                            <button onClick={() => removeInventoryItem(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                            <input aria-label="Quantity" type="number" min="0" step="any" value={item.qty} onChange={e => updateInventoryItem(item.id, 'qty', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input aria-label="Unit cost (RM)" type="number" min="0" step="any" value={item.unitCost} onChange={e => updateInventoryItem(item.id, 'unitCost', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: '#34d399' }}>{fmt(total).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                            <button aria-label="Remove inventory item" onClick={() => removeInventoryItem(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
                           </div>
                         );
                       })}
-                      <div style={{ display: 'grid', gridTemplateColumns: '90px 1fr 135px 75px 90px 110px 26px', gap: 4, padding: '6px', background: 'rgba(52,211,153,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span></span><span>TOTAL</span><span></span><span></span>
-                        <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(subledgerTotals.inventory).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '90px 1fr 135px 75px 90px 110px 26px', gap: 4, padding: '6px', background: 'rgba(52,211,153,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span><span></span><span></span><span></span>
+                        <span style={{ fontFamily: 'monospace', color: '#34d399' }}>{fmt(subledgerTotals.inventory).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                     </>
@@ -8348,52 +8373,52 @@ export default function App() {
               </div> </div>}
               
               {/* Trade Receivables */}
-            {register==='Customers' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>👥 Trade Receivables (Debtors)</span>
+            {register==='Customers' && <div className="ac-panel" data-numbers="3-5" style={{'--ledger-width':'760px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Trade Receivables (Debtors)</h3>
                   <button onClick={addReceivable} style={{ padding: '4px 10px', background: 'rgba(251,191,36,0.2)', border: 'none', borderRadius: 4, color: '#fbbf24', fontSize: 10, cursor: 'pointer' }}>+ Add Customer</button>
-                </div>
+                </header>
 
-                <div style={{ padding: '8px 16px', color: '#9ca3af', fontSize: 10 }}>
+                <div style={{ padding: '10px 16px', color: '#b7c2d2', fontSize: 12 }}>
                   Select a posting account for each new credit invoice or credit note. Opening invoices and documents posted elsewhere stay schedule-only. Classify actual receipts to Trade Receivables and update the Paid amount in the schedule.
                   {reportsCurrent && ` Closing AR in trial balance: ${fmt(res.tb.find(row => row.acc === 'trade_receivables')?.cl || 0)}.`}
                 </div>
-                <div style={{ padding: 12, maxHeight: 260, overflowY: 'auto', marginTop: 10 }}>
+                <div className="ac-table-wrap" role="region" aria-label="Customers table" tabIndex={0}>
                   {tradeReceivables.length === 0 ? (
                     <div style={{ padding: '8px 4px', textAlign: 'center', color: '#6b7280', fontSize: 10 }}>No per-customer detail yet. Click "+ Add Customer" to build an ageing schedule.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Customer</span><span>Invoice</span><span>Amount</span><span>Paid</span><span>Balance</span><span></span>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                        <span>Customer</span><span>Reference</span><span>Amount (RM)</span><span>Paid (RM)</span><span>Outstanding (RM)</span><span></span>
                       </div>
                       {tradeReceivables.map((item, i) => {
                         const balance = (parseFloat(item.amount) || 0) - (parseFloat(item.paid) || 0);
                         return (
-                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
-                            <input value={item.customerName} onChange={e => updateReceivable(item.id, 'customerName', e.target.value)} placeholder="Customer" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input value={item.invoiceNo} onChange={e => updateReceivable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input type="number" value={item.amount} onChange={e => updateReceivable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <input type="number" value={item.paid} onChange={e => updateReceivable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#fbbf24' : '#34d399' }}>{fmt(balance).replace('MYR', '')}</span>
-                            <button onClick={() => removeReceivable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                          <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                            <input aria-label="Customer" value={item.customerName} onChange={e => updateReceivable(item.id, 'customerName', e.target.value)} placeholder="Customer" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input aria-label="Document reference" value={item.invoiceNo} onChange={e => updateReceivable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updateReceivable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input aria-label="Paid (RM)" type="number" value={item.paid} onChange={e => updateReceivable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#fbbf24' : '#34d399' }}>{fmt(balance).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                            <button aria-label="Remove customer entry" onClick={() => removeReceivable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
 
-                            <div style={{ gridColumn: '1 / -1', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                            <details className="ac-detail"><summary>Details · {item.postingAccount ? postingAccounts[item.postingAccount] || 'Account selected' : 'Schedule only'}{item.dueDate ? ' · Due ' + item.dueDate : ''}</summary><div>
                               <label>Document date <input type="date" aria-label="AR document date" value={item.invoiceDate || ''} onChange={e => updateReceivable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
                               <label>Due date <input type="date" aria-label="AR due date" value={item.dueDate || ''} onChange={e => updateReceivable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
-                              <select aria-label="AR posting account" value={item.postingAccount || ''} onChange={e => updateReceivable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
+                              <label>Posting account<select aria-label="AR posting account" value={item.postingAccount || ''} onChange={e => updateReceivable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
                                 <option value="">Schedule only (no posting)</option>
                                 {[...invoiceAccounts.AR].map(code => <option key={code} value={code}>{postingAccounts[code]}</option>)}
-                              </select>
-                            </div>
+                              </select></label>
+                            </div></details>
                           </div>
                         );
                       })}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(251,191,36,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span><span></span>
-                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradeReceivables.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0)).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradeReceivables.reduce((s, i) => s + (parseFloat(i.paid) || 0), 0)).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#fbbf24' }}>{fmt(subledgerTotals.receivables).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(251,191,36,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span>
+                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradeReceivables.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradeReceivables.reduce((s, i) => s + (parseFloat(i.paid) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#fbbf24' }}>{fmt(subledgerTotals.receivables).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                     </>
@@ -8402,47 +8427,47 @@ export default function App() {
               </div> </div>}
               
               {/* Trade Payables */}
-            {register==='Suppliers' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>🏪 Trade Payables (Creditors)</span>
+            {register==='Suppliers' && <div className="ac-panel" data-numbers="3-5" style={{'--ledger-width':'760px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Trade Payables (Creditors)</h3>
                   <button onClick={addPayable} style={{ padding: '4px 10px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>+ Add Supplier</button>
-                </div>
-                <div style={{ padding: 12, maxHeight: 280, overflowY: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Suppliers table" tabIndex={0}>
                   {tradePayables.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No payables. Click "+ Add Supplier" to add.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(239,68,68,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Supplier</span><span>Invoice</span><span>Amount</span><span>Paid</span><span>Balance</span><span></span>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(239,68,68,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                        <span>Supplier</span><span>Reference</span><span>Amount (RM)</span><span>Paid (RM)</span><span>Outstanding (RM)</span><span></span>
                       </div>
                       {tradePayables.map((item, i) => {
                         const balance = (parseFloat(item.amount) || 0) - (parseFloat(item.paid) || 0);
                         return (
-                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
-                            <input value={item.supplierName} onChange={e => updatePayable(item.id, 'supplierName', e.target.value)} placeholder="Supplier" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input value={item.invoiceNo} onChange={e => updatePayable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input type="number" value={item.amount} onChange={e => updatePayable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <input type="number" value={item.paid} onChange={e => updatePayable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#f87171' : '#34d399' }}>{fmt(balance).replace('MYR', '')}</span>
-                            <button onClick={() => removePayable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                          <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                            <input aria-label="Supplier" value={item.supplierName} onChange={e => updatePayable(item.id, 'supplierName', e.target.value)} placeholder="Supplier" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input aria-label="Document reference" value={item.invoiceNo} onChange={e => updatePayable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updatePayable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input aria-label="Paid (RM)" type="number" value={item.paid} onChange={e => updatePayable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#f87171' : '#34d399' }}>{fmt(balance).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                            <button aria-label="Remove supplier entry" onClick={() => removePayable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
 
-                            <div style={{ gridColumn: '1 / -1', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                            <details className="ac-detail"><summary>Details · {item.postingAccount ? postingAccounts[item.postingAccount] || 'Account selected' : 'Schedule only'}{item.dueDate ? ' · Due ' + item.dueDate : ''}</summary><div>
                               <label>Document date <input type="date" aria-label="AP document date" value={item.invoiceDate || ''} onChange={e => updatePayable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
                               <label>Due date <input type="date" aria-label="AP due date" value={item.dueDate || ''} onChange={e => updatePayable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
-                              <select aria-label="AP posting account" value={item.postingAccount || ''} onChange={e => updatePayable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
+                              <label>Posting account<select aria-label="AP posting account" value={item.postingAccount || ''} onChange={e => updatePayable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
                                 <option value="">Schedule only (no posting)</option>
                                 {[...invoiceAccounts.AP].map(code => <option key={code} value={code}>{postingAccounts[code]}</option>)}
-                              </select>
-                            </div>
+                              </select></label>
+                            </div></details>
                           </div>
                         );
                       })}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(239,68,68,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span><span></span>
-                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradePayables.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0)).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradePayables.reduce((s, i) => s + (parseFloat(i.paid) || 0), 0)).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#f87171' }}>{fmt(subledgerTotals.payables).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(239,68,68,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span>
+                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradePayables.reduce((s, i) => s + (parseFloat(i.amount) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace' }}>{fmt(tradePayables.reduce((s, i) => s + (parseFloat(i.paid) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#f87171' }}>{fmt(subledgerTotals.payables).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                     </>
@@ -8454,24 +8479,24 @@ export default function App() {
             {/* Second row: Other Debtors, Other Creditors, Cash & Bank */}
 
               {/* Other Debtors */}
-            {register==='Other debtors' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>📋 Other Debtors</span>
+            {register==='Other debtors' && <div className="ac-panel" data-numbers="3-3" style={{'--ledger-width':'520px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Other Debtors</h3>
                   <button onClick={addOtherDebtor} style={{ padding: '4px 10px', background: 'rgba(139,92,246,0.2)', border: 'none', borderRadius: 4, color: '#c084fc', fontSize: 10, cursor: 'pointer' }}>+ Add</button>
-                </div>
-                <div style={{ padding: 12, maxHeight: 250, overflowY: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Other debtors table" tabIndex={0}>
                   {otherDebtors.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No items. Click "+ Add" to add deposits, prepayments, etc.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: 'rgba(139,92,246,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Description</span><span>Type</span><span style={{ textAlign: 'right' }}>Amount</span><span></span>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: 'rgba(139,92,246,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                        <span>Description</span><span>Type</span><span style={{ textAlign: 'right' }}>Amount (RM)</span><span></span>
                       </div>
                       {otherDebtors.map((item, i) => (
-                        <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                        <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                           <input value={item.description} onChange={e => updateOtherDebtor(item.id, 'description', e.target.value)} placeholder="Description" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                          <select value={item.type} onChange={e => updateOtherDebtor(item.id, 'type', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
+                          <select aria-label="Type" value={item.type} onChange={e => updateOtherDebtor(item.id, 'type', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
                             <option value="DEPOSIT">Deposit</option>
                             <option value="PREPAID">Prepaid</option>
                             <option value="ADVANCE">Advance</option>
@@ -8479,13 +8504,13 @@ export default function App() {
                             <option value="RELATED_PARTY">Due from related parties</option>
                             <option value="OTHER">Other</option>
                           </select>
-                          <input type="number" value={item.amount} onChange={e => updateOtherDebtor(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                          <button onClick={() => removeOtherDebtor(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                          <input aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updateOtherDebtor(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                          <button aria-label="Remove debtor entry" onClick={() => removeOtherDebtor(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
                         </div>
                       ))}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '6px', background: 'rgba(139,92,246,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span><span></span>
-                        <span style={{ fontFamily: 'monospace', color: '#c084fc', textAlign: 'right' }}>{fmt(subledgerTotals.otherDebtors).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '6px', background: 'rgba(139,92,246,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span>
+                        <span style={{ fontFamily: 'monospace', color: '#c084fc', textAlign: 'right' }}>{fmt(subledgerTotals.otherDebtors).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                     </>
@@ -8494,37 +8519,37 @@ export default function App() {
               </div> </div>}
               
               {/* Other Creditors */}
-            {register==='Other creditors' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>📑 Other Creditors</span>
+            {register==='Other creditors' && <div className="ac-panel" data-numbers="3-3" style={{'--ledger-width':'520px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Other Creditors</h3>
                   <button onClick={addOtherCreditor} style={{ padding: '4px 10px', background: 'rgba(244,114,182,0.2)', border: 'none', borderRadius: 4, color: '#f472b6', fontSize: 10, cursor: 'pointer' }}>+ Add</button>
-                </div>
-                <div style={{ padding: 12, maxHeight: 250, overflowY: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Other creditors table" tabIndex={0}>
                   {otherCreditors.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No items. Click "+ Add" to add accruals, deposits received, etc.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: 'rgba(244,114,182,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Description</span><span>Type</span><span style={{ textAlign: 'right' }}>Amount</span><span></span>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: 'rgba(244,114,182,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                        <span>Description</span><span>Type</span><span style={{ textAlign: 'right' }}>Amount (RM)</span><span></span>
                       </div>
                       {otherCreditors.map((item, i) => (
-                        <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                        <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                           <input value={item.description} onChange={e => updateOtherCreditor(item.id, 'description', e.target.value)} placeholder="Description" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                          <select value={item.type} onChange={e => updateOtherCreditor(item.id, 'type', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
+                          <select aria-label="Type" value={item.type} onChange={e => updateOtherCreditor(item.id, 'type', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
                             <option value="ACCRUAL">Accrual</option>
                             <option value="DEPOSIT_RECEIVED">Deposit Received</option>
                             <option value="ADVANCE_RECEIVED">Advance Received</option>
                             <option value="RELATED_PARTY">Due to related parties</option>
                             <option value="OTHER">Other</option>
                           </select>
-                          <input type="number" value={item.amount} onChange={e => updateOtherCreditor(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                          <button onClick={() => removeOtherCreditor(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                          <input aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updateOtherCreditor(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                          <button aria-label="Remove creditor entry" onClick={() => removeOtherCreditor(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
                         </div>
                       ))}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '6px', background: 'rgba(244,114,182,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span><span></span>
-                        <span style={{ fontFamily: 'monospace', color: '#f472b6', textAlign: 'right' }}>{fmt(subledgerTotals.otherCreditors).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr 160px 140px 26px', gap: 4, padding: '6px', background: 'rgba(244,114,182,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span>
+                        <span style={{ fontFamily: 'monospace', color: '#f472b6', textAlign: 'right' }}>{fmt(subledgerTotals.otherCreditors).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                     </>
@@ -8533,20 +8558,20 @@ export default function App() {
               </div> </div>}
               
               {/* Cash & Bank - V10: Auto-calculated from transactions */}
-            {register==='Cash & bank' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>🏦 Cash & Bank</span>
-                  <span style={{ fontSize: 9, color: '#6b7280' }}>Auto-calculated from transactions</span>
-                </div>
-                <div style={{ padding: 12, maxHeight: 280, overflowY: 'auto' }}>
+            {register==='Cash & bank' && <div className="ac-panel" data-numbers="2-4" style={{'--ledger-width':'630px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Cash & Bank</h3>
+                  <span style={{ fontSize: 9, color: '#b7c2d2' }}>Calculated from transactions · RM</span>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Cash and bank table" tabIndex={0}>
                   {banks.length === 0 && cashBankLedger.filter(c => c.accountName?.toLowerCase().includes('cash')).length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>
                       No bank accounts. Add banks in the "Banks" tab to see balances here.
                     </div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: 'rgba(59,130,246,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: 'rgba(59,130,246,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
                         <span>Account Name</span>
                         <span style={{ textAlign: 'right' }}>Opening</span>
                         <span style={{ textAlign: 'right' }}>Movement</span>
@@ -8562,31 +8587,31 @@ export default function App() {
                         
                         return (
                           <React.Fragment key={bank.id}>
-                            <div style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                            <div className="ac-row" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                               <div>
                                 <div style={{ fontWeight: 500 }}>{bank.bankName}</div>
                                 <div style={{ fontSize: 8, color: '#6b7280' }}>{bank.txCount} txns</div>
                               </div>
                               <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#9ca3af' }}>
-                                {fmt(bank.openingBalance).replace('MYR', '')}
+                                {fmt(bank.openingBalance).replace(/^(?:MYR|RM)\s*/, '')}
                               </span>
                               <span style={{ fontFamily: 'monospace', textAlign: 'right', color: movement >= 0 ? '#34d399' : '#f87171' }}>
-                                {movement >= 0 ? '+' : ''}{fmt(movement).replace('MYR', '')}
+                                {movement >= 0 ? '+' : ''}{fmt(movement).replace(/^(?:MYR|RM)\s*/, '')}
                               </span>
                               <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#60a5fa', fontWeight: 600 }}>
-                                {fmt(displayClosing).replace('MYR', '')}
+                                {fmt(displayClosing).replace(/^(?:MYR|RM)\s*/, '')}
                               </span>
                             </div>
                             {/* V10: Show reconciliation difference if calculated differs from bank statement */}
                             {hasReconciliationDiff && (
-                              <div style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '2px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, alignItems: 'center', fontSize: 8, color: '#fbbf24', marginBottom: 4 }}>
+                              <div className="ac-row ac-adjustment" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '2px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, alignItems: 'center', fontSize: 8, color: '#fbbf24', marginBottom: 4 }}>
                                 <span>↳ Calculated from txns</span>
                                 <span></span>
                                 <span style={{ textAlign: 'right', color: '#f87171' }}>
-                                  Diff: {fmt(bank.ledgerClosing - bank.closingBalance).replace('MYR', '')}
+                                  Diff: {fmt(bank.ledgerClosing - bank.closingBalance).replace(/^(?:MYR|RM)\s*/, '')}
                                 </span>
                                 <span style={{ fontFamily: 'monospace', textAlign: 'right' }}>
-                                  {fmt(bank.closingBalance).replace('MYR', '')}
+                                  {fmt(bank.closingBalance).replace(/^(?:MYR|RM)\s*/, '')}
                                 </span>
                               </div>
                             )}
@@ -8599,33 +8624,33 @@ export default function App() {
                         const cashOpening = parseFloat(item.openingBalance) || 0;
                         const movement = subledgerTotals.cashClosing - cashOpening;
                         return (
-                          <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, alignItems: 'center', fontSize: 9, marginTop: 4 }}>
+                          <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, alignItems: 'center', fontSize: 9, marginTop: 4 }}>
                             <div>
                               <div style={{ fontWeight: 500 }}>{item.accountName || 'Cash'}</div>
                               <div style={{ fontSize: 8, color: '#fbbf24' }}>{cashTxs.length} vouchers</div>
                             </div>
                             <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#9ca3af' }}>
-                              {fmt(cashOpening).replace('MYR', '')}
+                              {fmt(cashOpening).replace(/^(?:MYR|RM)\s*/, '')}
                             </span>
                             <span style={{ fontFamily: 'monospace', textAlign: 'right', color: movement >= 0 ? '#34d399' : '#f87171' }}>
-                              {movement >= 0 ? '+' : ''}{fmt(movement).replace('MYR', '')}
+                              {movement >= 0 ? '+' : ''}{fmt(movement).replace(/^(?:MYR|RM)\s*/, '')}
                             </span>
                             <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#fbbf24', fontWeight: 600 }}>
-                              {fmt(subledgerTotals.cashClosing).replace('MYR', '')}
+                              {fmt(subledgerTotals.cashClosing).replace(/^(?:MYR|RM)\s*/, '')}
                             </span>
                           </div>
                         );
                       })}
                       
                       {/* Total row */}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '6px', background: 'rgba(59,130,246,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '6px', background: 'rgba(59,130,246,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span>
                         <span style={{ fontFamily: 'monospace', color: '#9ca3af', textAlign: 'right' }}>
-                          {fmt(subledgerTotals.bankBalances.reduce((s, b) => s + b.openingBalance, 0) + (parseFloat(cashBankLedger.find(c => c.accountName?.toLowerCase().includes('cash'))?.openingBalance) || 0)).replace('MYR', '')}
+                          {fmt(subledgerTotals.bankBalances.reduce((s, b) => s + b.openingBalance, 0) + (parseFloat(cashBankLedger.find(c => c.accountName?.toLowerCase().includes('cash'))?.openingBalance) || 0)).replace(/^(?:MYR|RM)\s*/, '')}
                         </span>
                         <span style={{ fontFamily: 'monospace', textAlign: 'right' }}></span>
                         <span style={{ fontFamily: 'monospace', color: '#60a5fa', textAlign: 'right' }}>
-                          {fmt(subledgerTotals.cashBank).replace('MYR', '')}
+                          {fmt(subledgerTotals.cashBank).replace(/^(?:MYR|RM)\s*/, '')}
                         </span>
                       </div>
                       
@@ -8650,41 +8675,41 @@ export default function App() {
             {/* Third row: Borrowings */}
 
               {/* Short-Term Borrowings */}
-            {register==='Loans' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>💳 Short-Term Borrowings</span>
+            {register==='Loans' && <div className="ac-panel" data-numbers="3-5" style={{'--ledger-width':'790px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Short-term borrowings <small>(RM)</small></h3>
                   <button onClick={addShortTermBorrowing} style={{ padding: '4px 10px', background: 'rgba(251,146,60,0.2)', border: 'none', borderRadius: 4, color: '#fb923c', fontSize: 10, cursor: 'pointer' }}>+ Add Loan</button>
-                </div>
-                <div style={{ padding: 12, maxHeight: 280, overflowY: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Short-term borrowings table" tabIndex={0}>
                   {shortTermBorrowings.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No short-term borrowings. Click "+ Add Loan" to add overdraft, short-term loans, etc.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(251,146,60,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(251,146,60,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
                         <span>Lender</span><span>Type</span><span style={{ textAlign: 'right' }}>Opening</span><span style={{ textAlign: 'right' }}>Drawdown</span><span style={{ textAlign: 'right' }}>Repaid</span><span></span>
                       </div>
                       {shortTermBorrowings.map((item, i) => (
-                        <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                        <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                           <input value={item.lender} onChange={e => updateShortTermBorrowing(item.id, 'lender', e.target.value)} placeholder="Lender name" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                          <select value={item.loanType} onChange={e => updateShortTermBorrowing(item.id, 'loanType', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
+                          <select aria-label="Loan type" value={item.loanType} onChange={e => updateShortTermBorrowing(item.id, 'loanType', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
                             <option value="BANK_OVERDRAFT">Overdraft</option>
                             <option value="SHORT_TERM_LOAN">ST Loan</option>
                             <option value="HP_CURRENT">HP (Current)</option>
                             <option value="TRADE_FINANCING">Trade Finance</option>
                             <option value="OTHER">Other</option>
                           </select>
-                          <input type="number" value={item.openingBalance} onChange={e => updateShortTermBorrowing(item.id, 'openingBalance', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                          <input type="number" value={item.drawdown} onChange={e => updateShortTermBorrowing(item.id, 'drawdown', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(74,222,128,0.1)' }} />
-                          <input type="number" value={item.repayment} onChange={e => updateShortTermBorrowing(item.id, 'repayment', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(248,113,113,0.1)' }} />
-                          <button onClick={() => removeShortTermBorrowing(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                          <input aria-label="Opening principal (RM)" type="number" value={item.openingBalance} onChange={e => updateShortTermBorrowing(item.id, 'openingBalance', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                          <input aria-label="Drawdown (RM)" type="number" value={item.drawdown} onChange={e => updateShortTermBorrowing(item.id, 'drawdown', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(74,222,128,0.1)' }} />
+                          <input aria-label="Principal repaid (RM)" type="number" value={item.repayment} onChange={e => updateShortTermBorrowing(item.id, 'repayment', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(248,113,113,0.1)' }} />
+                          <button aria-label="Remove short-term loan" onClick={() => removeShortTermBorrowing(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
                         </div>
                       ))}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(251,146,60,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span><span></span>
-                        <span style={{ fontFamily: 'monospace', color: '#9ca3af', textAlign: 'right' }}>{fmt(subledgerTotals.stBorrOpening || 0).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#4ade80', textAlign: 'right' }}>{fmt(shortTermBorrowings.reduce((s, i) => s + (parseFloat(i.drawdown) || 0), 0)).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>{fmt(shortTermBorrowings.reduce((s, i) => s + (parseFloat(i.repayment) || 0), 0)).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(251,146,60,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span>
+                        <span style={{ fontFamily: 'monospace', color: '#9ca3af', textAlign: 'right' }}>{fmt(subledgerTotals.stBorrOpening || 0).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#4ade80', textAlign: 'right' }}>{fmt(shortTermBorrowings.reduce((s, i) => s + (parseFloat(i.drawdown) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>{fmt(shortTermBorrowings.reduce((s, i) => s + (parseFloat(i.repayment) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 6px', background: 'rgba(251,146,60,0.25)', borderRadius: 4, marginTop: 4, fontSize: 10, fontWeight: 700 }}>
@@ -8697,24 +8722,24 @@ export default function App() {
               </div> </div>}
               
               {/* Long-Term Borrowings */}
-            {register==='Loans' && <div className="ac-panel">
-              <div style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
-                <div style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 13 }}>🏛️ Long-Term Borrowings</span>
+            {register==='Loans' && <div className="ac-panel" data-numbers="3-5" style={{'--ledger-width':'790px'}}>
+              <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
+                <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3>Long-term borrowings <small>(RM)</small></h3>
                   <button onClick={addLongTermBorrowing} style={{ padding: '4px 10px', background: 'rgba(168,85,247,0.2)', border: 'none', borderRadius: 4, color: '#a855f7', fontSize: 10, cursor: 'pointer' }}>+ Add Loan</button>
-                </div>
-                <div style={{ padding: 12, maxHeight: 280, overflowY: 'auto' }}>
+                </header>
+                <div className="ac-table-wrap" role="region" aria-label="Long-term borrowings table" tabIndex={0}>
                   {longTermBorrowings.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No long-term borrowings. Click "+ Add Loan" to add term loans, HP, mortgages, etc.</div>
                   ) : (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(168,85,247,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
+                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: 'rgba(168,85,247,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
                         <span>Lender</span><span>Type</span><span style={{ textAlign: 'right' }}>Opening</span><span style={{ textAlign: 'right' }}>Drawdown</span><span style={{ textAlign: 'right' }}>Repaid</span><span></span>
                       </div>
                       {longTermBorrowings.map((item, i) => (
-                        <div key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
+                        <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
                           <input value={item.lender} onChange={e => updateLongTermBorrowing(item.id, 'lender', e.target.value)} placeholder="Lender name" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                          <select value={item.loanType} onChange={e => updateLongTermBorrowing(item.id, 'loanType', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
+                          <select aria-label="Loan type" value={item.loanType} onChange={e => updateLongTermBorrowing(item.id, 'loanType', e.target.value)} style={{ ...inputStyle, padding: '3px 4px', fontSize: 8, cursor: 'pointer' }}>
                             <option value="TERM_LOAN">Term Loan</option>
                             <option value="HIRE_PURCHASE">Hire Purchase</option>
                             <option value="MORTGAGE">Mortgage</option>
@@ -8722,17 +8747,17 @@ export default function App() {
                             <option value="RELATED_PARTY_LOAN">Related Party</option>
                             <option value="OTHER">Other</option>
                           </select>
-                          <input type="number" value={item.openingBalance} onChange={e => updateLongTermBorrowing(item.id, 'openingBalance', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                          <input type="number" value={item.drawdown} onChange={e => updateLongTermBorrowing(item.id, 'drawdown', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(74,222,128,0.1)' }} />
-                          <input type="number" value={item.repayment} onChange={e => updateLongTermBorrowing(item.id, 'repayment', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(248,113,113,0.1)' }} />
-                          <button onClick={() => removeLongTermBorrowing(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                          <input aria-label="Opening principal (RM)" type="number" value={item.openingBalance} onChange={e => updateLongTermBorrowing(item.id, 'openingBalance', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                          <input aria-label="Drawdown (RM)" type="number" value={item.drawdown} onChange={e => updateLongTermBorrowing(item.id, 'drawdown', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(74,222,128,0.1)' }} />
+                          <input aria-label="Principal repaid (RM)" type="number" value={item.repayment} onChange={e => updateLongTermBorrowing(item.id, 'repayment', e.target.value)} placeholder="0" style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9, background: 'rgba(248,113,113,0.1)' }} />
+                          <button aria-label="Remove long-term loan" onClick={() => removeLongTermBorrowing(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
                         </div>
                       ))}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(168,85,247,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>TOTAL</span><span></span>
-                        <span style={{ fontFamily: 'monospace', color: '#9ca3af', textAlign: 'right' }}>{fmt(subledgerTotals.ltBorrOpening || 0).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#4ade80', textAlign: 'right' }}>{fmt(longTermBorrowings.reduce((s, i) => s + (parseFloat(i.drawdown) || 0), 0)).replace('MYR', '')}</span>
-                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>{fmt(longTermBorrowings.reduce((s, i) => s + (parseFloat(i.repayment) || 0), 0)).replace('MYR', '')}</span>
+                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr 140px repeat(3,110px) 26px', gap: 4, padding: '6px', background: 'rgba(168,85,247,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
+                        <span>Total</span><span></span>
+                        <span style={{ fontFamily: 'monospace', color: '#9ca3af', textAlign: 'right' }}>{fmt(subledgerTotals.ltBorrOpening || 0).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#4ade80', textAlign: 'right' }}>{fmt(longTermBorrowings.reduce((s, i) => s + (parseFloat(i.drawdown) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
+                        <span style={{ fontFamily: 'monospace', color: '#f87171', textAlign: 'right' }}>{fmt(longTermBorrowings.reduce((s, i) => s + (parseFloat(i.repayment) || 0), 0)).replace(/^(?:MYR|RM)\s*/, '')}</span>
                         <span></span>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 6px', background: 'rgba(168,85,247,0.25)', borderRadius: 4, marginTop: 4, fontSize: 10, fontWeight: 700 }}>
