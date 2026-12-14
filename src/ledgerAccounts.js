@@ -75,6 +75,13 @@ export function priorOpeningBalances(prior, existing, banks) {
   return { balances:fresh };
 }
 
+// Missing and zero are equivalent; compare each account at the ledger precision.
+export function sameOpeningBalances(expected, actual) {
+  if (!expected || !actual) return false;
+  return [...new Set([...Object.keys(expected), ...Object.keys(actual)])]
+    .every(key => Number.isFinite(money(expected[key])) && money(expected[key]) === money(actual[key]));
+}
+
 export function clearSettlementHint(description, amount) {
   const text = String(description||'').toLowerCase();
   if (!(amount>0 || amount<0)) return null;

@@ -17,7 +17,7 @@ const EMPTY_SME_REVIEW = { confirmed: false, incorporatedResident: false, groupC
 
 import { getCaBasisPeriod, nonnegativeNumber, summariseCapitalAllowance } from './capitalAllowance.js';
 import { belongsToStatement, planStatementImport } from './bankImport.js';
-import { ledgerCode, chartLabelMap, closingTrialBalance, priorOpeningBalances, clearSettlementHint, namedBankKey } from './ledgerAccounts.js';
+import { ledgerCode, chartLabelMap, closingTrialBalance, priorOpeningBalances, sameOpeningBalances, clearSettlementHint, namedBankKey } from './ledgerAccounts.js';
 import { cashTransferCandidates, isPettyCashVoucher, matchCashTransfers, matchedCashTransferJournal } from './cashTransfers.js';
 import { calculateOpenItemAgeing } from './reportControls.js';
 import './priorFinancialStatements.css';
@@ -1494,7 +1494,7 @@ export default function App() {
   const [priorFSYear, setPriorFSYear] = useState(new Date().getFullYear() - 1);
   const [savedPriorPeriod, setSavedPriorPeriod] = useState(blankPriorPeriod);
   const [priorCashFlow, setPriorCashFlow] = useState(newPriorCashDraft);
-  const [priorFSApplied, setPriorFSApplied] = useState(false); // Track if prior FS applied
+  const [priorOpeningApplied, setPriorOpeningApplied] = useState(false); // Opening sourced from Prior FS
   const [currentYear, setCurrentYear] = useState(new Date().getFullYear());
   const [showExportModal, setShowExportModal] = useState(false);
   const [previewContent, setPreviewContent] = useState(null);
@@ -1899,7 +1899,7 @@ export default function App() {
   const bankReportingPeriod = getReportingPeriod({
     currentYear, financialYearEnd, isNewCompany, reportingPeriodStart, reportingPeriodEnd,
   });
-  const comparativeScope = priorPeriodScope(workspaceId, companyName, companyRegNo, bankReportingPeriod, priorFSYear);
+  const comparativeScope = !isNewCompany && priorPeriodScope(workspaceId, companyName, companyRegNo, bankReportingPeriod, priorFSYear);
   const priorStatutoryPeriod = comparativeScope && savedPriorPeriod.scope === comparativeScope ? savedPriorPeriod : blankPriorPeriod();
   const priorPeriodCheck = checkPriorPeriod(priorStatutoryPeriod, bankReportingPeriod, priorFSYear);
   const updatePriorPeriod = (key, value) => setSavedPriorPeriod(prev => ({
@@ -3214,25 +3214,30 @@ export default function App() {
     if (plan.status === 'imported') setPdfText('');
   };
 
-  // Prior financial statements give aggregate cash; separate GL balances must be retained or entered explicitly.
-  const applyPriorFS = () => {
+  // Prior FS supplies aggregate cash, but each named ledger balance is explicit.
+  const priorOpeningReview = (() => {
+    if (isNewCompany) return { issue:'First accounting period: there are no prior balances to apply.' };
     const mapped = new Set(Object.values(FS_STRUCTURE.balance).flat().map(item => item.id));
     const unposted = priorBSItems.filter(item => Number(item.value) && (item.custom || !mapped.has(item.id)));
-    if (unposted.length) {
-      alert(`Map these prior-year balances to valid chart lines before applying: ${unposted.map(item=>item.label).join(', ')}.`);
-      return;
-    }
-    const {balances,issue} = priorOpeningBalances(priorBS, ob, banks);
-    if (issue) {
-      alert(issue);
-      return;
-    }
+    if (unposted.length) return { issue:`Map these balances to a chart line before applying: ${unposted.map(item=>item.label).join(', ')}.` };
+    return priorOpeningBalances(priorBS, ob, banks);
+  })();
+  const hasPriorOpeningData = Boolean(priorCalc.totA || priorCalc.totLE || priorBSItems.some(item => Number(item.value)));
+  const priorOpeningStale = !isNewCompany && priorOpeningApplied &&
+    (Boolean(priorOpeningReview.issue) || !sameOpeningBalances(priorOpeningReview.balances, ob));
+  const applyPriorFS = () => {
+    const { balances, issue } = priorOpeningReview;
+    if (issue || !balances) return;
+    if (Object.values(ob).some(value => Number(value)) && !sameOpeningBalances(balances, ob) &&
+      !confirm('Replace the current opening balances with the reviewed prior-year balance sheet? Download a backup first if you need to keep the existing balances.')) return;
     setOb(balances);
-    setPriorFSApplied(true);
+    setPriorOpeningApplied(true);
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Prior year (${priorFSYear}) balances applied to Opening Balances` }]);
   };
 
   const loadSample = () => {
+    setPriorOpeningApplied(false);
+    setIsNewCompany(false);
     // ── Company Setup ────────────────────────────────────────
     setCompanyType('SDN_BHD');
     setCompanyName('Ashcore Technology Solutions Sdn Bhd');
@@ -3950,7 +3955,7 @@ export default function App() {
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
     companyType, companyName, companyRegNo, accountingStandard, priorFSYear, priorCashFlow, taxSettings, smeQualified, enterpriseTaxProfile]);
   const [generatedFrom, setGeneratedFrom] = useState(null);
-  const reportsCurrent = !!res && generatedFrom === reportInputKey;
+  const reportsCurrent = !!res && !priorOpeningStale && generatedFrom === reportInputKey;
   const stockErrors = inventoryLedger.flatMap((row,i) =>
     [row.qty,row.unitCost].some(v=>v == null || String(v).trim()==='' || !Number.isFinite(Number(v)) || Number(v)<0)
       ? [(row.itemCode || 'Row '+(i+1))+' — enter a quantity and unit cost of zero or more.'] : []);
@@ -3994,6 +3999,7 @@ export default function App() {
 
   const run = () => {
     if (busy || sessionLoadLock.current) return;
+    if (priorOpeningStale) { setTab('priorfs'); return; }
     const epoch = workspaceEpoch.current;
     const period = bankReportingPeriod;
     const allTxs = [...txs, ...cashTxs];
@@ -4069,7 +4075,7 @@ export default function App() {
         if (bank.ledgerClosing !== null) controls.push(control(`Bank: ${bank.bankName}`,
           [`bank_${bank.bankName.toLowerCase().replace(/\s+/g, '_')}`], bank.ledgerClosing));
       }
-      const fsResult = FSEngine.process(allTxs, ob, priorISData, priorBSData,
+      const fsResult = FSEngine.process(allTxs, ob, isNewCompany ? {} : priorISData, isNewCompany ? {} : priorBSData,
         (profit, dep, oi) => calculateTaxDetailed(profit, dep, oi).recognizedTaxExpense, {
           period, sole: companyType === 'ENTERPRISE', controls, banks,
           depreciation: subledgerTotals.ppe.currentDep,
@@ -4144,8 +4150,9 @@ export default function App() {
       alert('Regenerate financial statements before exporting a draft.');
       return null;
     }
-    const priorCashVerified = priorFinancialEvidence(priorBSItems.filter(row => row.id === 'CASH_BANK'));
-    const cashCheck = verifyPriorCashFlow(priorCashFlow, priorFSYear, priorCashVerified ? res.bs.py_cash : null);
+    const eligiblePriorCash = isNewCompany ? newPriorCashDraft() : priorCashFlow;
+    const priorCashVerified = !isNewCompany && priorFinancialEvidence(priorBSItems.filter(row => row.id === 'CASH_BANK'));
+    const cashCheck = verifyPriorCashFlow(eligiblePriorCash, priorFSYear, priorCashVerified ? res.bs.py_cash : null);
     if (cashCheck.status === 'invalid') {
       alert(cashCheck.reason);
       return null;
@@ -4155,7 +4162,7 @@ export default function App() {
       priorIncome: priorFinancialEvidence(priorISItems),
       priorBalance: priorFinancialEvidence(priorBSItems),
       priorFields: priorBSItems.filter(item => priorFinancialEvidence([item])).map(item => item.id),
-      priorCashVerified, priorCashFlow,
+      priorCashVerified, priorCashFlow: eligiblePriorCash,
       companyName, companyRegNo, companyType, standard: accountingStandard, lang,
       disclosures: currentStatutoryDisclosures,
       schedules: {tradeReceivables, tradePayables, otherDebtors, otherCreditors, inventoryLedger,
@@ -5577,8 +5584,9 @@ export default function App() {
       financialYearEnd,
       currentYear,
       priorFSYear,
-      priorStatutoryPeriod,
-      priorCashFlow,
+      priorStatutoryPeriod: isNewCompany ? blankPriorPeriod() : priorStatutoryPeriod,
+      priorCashFlow: isNewCompany ? newPriorCashDraft() : priorCashFlow,
+      priorOpeningApplied: !isNewCompany && priorOpeningApplied,
       statutoryDisclosures,
       // V10: New company workflow
       isNewCompany,
@@ -5700,7 +5708,7 @@ export default function App() {
     setShowExportModal(false);
     setPreviewContent(null);
     setPreviewType(null);
-    setPriorFSApplied(false);
+    setPriorOpeningApplied(data.priorOpeningApplied);
     setPriorDepreciation('');
     setPriorFSMode('manual');
     setPriorFSFile(null);
@@ -6013,7 +6021,7 @@ export default function App() {
                         setIsNewCompany(e.target.checked);
                         if (e.target.checked) {
                           // Reset prior FS fields for new company
-                          setPriorFSApplied(false);
+                          setPriorOpeningApplied(false);
                           setOb({});
                         } else {
                           setReportingPeriodStart('');
@@ -6580,62 +6588,31 @@ export default function App() {
         {/* Prior Year FS Tab */}
         {tab === 'priorfs' && (
           <div className="prior-financial-statements">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+            <div className="prior-workflow-title">
+              <h2>Prior-year financial statements</h2>
+              <p>{isNewCompany ? 'This is the first accounting period. There are no prior-year statements to carry forward.' : 'Enter or upload last year’s accounts. Then review what will carry into this year’s opening balances.'}</p>
+            </div>
+            <div className="prior-nav">
               <button onClick={goBack} style={{ ...backBtnStyle, color: 'var(--prior-fg)', borderColor: 'var(--prior-boundary)' }}>← Setup</button>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <label htmlFor="prior-fs-year" style={{ fontSize: 11, color: 'var(--prior-muted)' }}>Prior Year:</label>
-                <input id="prior-fs-year" type="number" value={priorFSYear} onChange={e => setPriorFSYear(parseInt(e.target.value))} style={{ width: 70, padding: '4px 8px', fontSize: 12 }} />
-                <button onClick={goNext} style={{ ...nextBtnStyle, background: '#4338ca' }}>Next: Bank Setup →</button>
+                {!isNewCompany && <><label htmlFor="prior-fs-year" style={{ fontSize: 11, color: 'var(--prior-muted)' }}>Prior Year:</label>
+                <input id="prior-fs-year" type="number" value={priorFSYear} onChange={e => setPriorFSYear(parseInt(e.target.value))} style={{ width: 70, padding: '4px 8px', fontSize: 12 }} /></>}
+                {!isNewCompany && <a className="prior-review-link" href="#prior-review" onClick={event => {
+                  event.preventDefault();
+                  const target = document.getElementById('prior-review');
+                  target?.focus({preventScroll:true});
+                  target?.scrollIntoView({block:'start'});
+                }}>Review opening balances ↓</a>}
+                <button onClick={goNext} style={{ ...nextBtnStyle, background: '#4338ca' }}>{(isNewCompany || (priorOpeningApplied && !priorOpeningStale)) ? 'Continue to Banks →' : 'Go to Banks without applying →'}</button>
               </div>
             </div>
             
-            <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
-              <legend>Optional dates from the prior financial statements</legend>
-              <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Copy the actual prior period start and end from the prior accounts. Leave both blank if unknown. The export then uses the prior year only.</p>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
-                {['start','end'].map(key => <label key={key} style={{ fontSize: 12 }}>
-                  {key === 'start' ? 'Prior period start' : 'Prior period end'}
-                  <input type="date" disabled={!comparativeScope} value={priorStatutoryPeriod[key]} onChange={e=>updatePriorPeriod(key,e.target.value)} style={{display:'block', width:'100%'}} />
-                </label>)}
-              </div>
-              {!priorPeriodCheck.valid && <p role="status" style={{ fontSize: 12, color:'var(--prior-fg)' }}>Dates are not used until both are valid, the prior period ends in the selected prior year, and it ends before the current period starts.</p>}
-            </fieldset>
-            <fieldset style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
-              <legend>Optional prior cash-flow comparative</legend>
-              <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Use the totals in the sourced prior cash-flow statement. Enter outflows as negative amounts. An unconfirmed comparative is not exported.</p>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
-                {[
-                  ['openingCash', 'Prior opening cash (RM)'],
-                  ['netOperating', 'Prior operating cash flow (RM)'],
-                  ['netInvesting', 'Prior investing cash flow (RM)'],
-                  ['netFinancing', 'Prior financing cash flow (RM)'],
-                  ['closingCash', 'Prior closing cash (RM)'],
-                ].map(([key, label]) => <label key={key} style={{ fontSize: 12 }}>{label}
-                  <input type="number" step="0.01" style={{ display: 'block', width: '100%' }}
-                    value={priorCashFlow[key]} onChange={e => { const value = e.target.value; setPriorCashFlow(prev => ({ ...prev, [key]: value, confirmed: false })); }} />
-                </label>)}
-                <label style={{ fontSize: 12 }}>Prior cash-flow source reference
-                  <input type="text" maxLength={200} style={{ display: 'block', width: '100%' }}
-                    value={priorCashFlow.sourceRef} onChange={e => { const sourceRef = e.target.value; setPriorCashFlow(prev => ({ ...prev, sourceRef, confirmed: false })); }} />
-                </label>
-              </div>
-              <label style={{ display: 'block', marginTop: 10, fontSize: 12 }}>
-                <input type="checkbox" checked={priorCashFlow.confirmed}
-                  onChange={e => { const confirmed = e.target.checked; setPriorCashFlow(prev => ({ ...prev, confirmed, priorYear: priorFSYear })); }} />
-                Confirm these totals against the sourced prior cash-flow statement
-              </label>
-              {priorCashFlow.confirmed && (() => {
-                const evidence = priorBSItems.filter(row => row.id === 'CASH_BANK');
-                const priorCash = priorFinancialEvidence(evidence) ? priorCalc.bank : null;
-                const check = verifyPriorCashFlow(priorCashFlow, priorFSYear, priorCash);
-                return <p role="status" style={{ fontSize: 12, color: check.status === 'verified' ? '#86efac' : '#fda4af' }}>{check.status === 'verified' ? 'Prior cash-flow totals reconcile to prior balance sheet cash.' : check.reason}</p>;
-              })()}
-            </fieldset>
-
+            {!isNewCompany && <>
+            {priorOpeningStale && <p className="prior-status prior-warning" role="status"><strong>Changes not applied.</strong> Review and reapply before generating statements.</p>}
             {/* Mode Toggle & Upload */}
             <div style={{ background: 'var(--prior-surface)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', marginBottom: 16, padding: 16 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', marginBottom: 12 }}>
-                <span style={{ fontSize: 12, fontWeight: 600 }}>Input Mode:</span>
+                <strong>1. Enter or upload prior-year accounts</strong>
                 <button 
                   onClick={() => setPriorFSMode('manual')}
                   className="prior-fs-mode" aria-pressed={priorFSMode === 'manual'}
@@ -7027,43 +7004,66 @@ export default function App() {
               </div>
             </div>
           
-          {/* Fixed Apply Button at Bottom - Always Visible */}
-          <div style={{ 
-            marginTop: 16,
-            padding: '16px 0'
-          }}>
-            {!priorFSApplied ? (
-              <button 
-                onClick={applyPriorFS}
-                disabled={priorCalc.totA === 0 && priorCalc.totLE === 0} 
-                style={{ 
-                  width: '100%', 
-                  padding: '14px 20px', 
-                  background: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? '#067756' : '#293548',
-                  border: 'none', 
-                  borderRadius: 8, 
-                  color: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? 'var(--prior-fg)' : 'var(--prior-muted)',
-                  fontSize: 14, 
-                  fontWeight: 700, 
-                  cursor: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? 'pointer' : 'not-allowed',
-                  boxShadow: (priorCalc.totA !== 0 || priorCalc.totLE !== 0) ? '0 4px 12px rgba(16,185,129,0.3)' : 'none'
-                }}
-              >
-                ✓ Apply Prior Year Balances to Opening Balances
-              </button>
-            ) : (
-              <div style={{ 
-                padding: '14px 20px', 
-                background: 'rgba(52,211,153,0.15)', 
-                border: '2px solid rgba(52,211,153,0.4)', 
-                borderRadius: 8,
-                textAlign: 'center'
-              }}>
-                <div style={{ color: '#34d399', fontWeight: 700, fontSize: 14 }}>✓ Prior Year Balances Applied Successfully</div>
-                <div style={{ color: 'var(--prior-muted)', fontSize: 12, marginTop: 4 }}>Opening balances have been updated. Click "Banks →" above to continue.</div>
+          <section id="prior-review" tabIndex={-1} className="prior-review" aria-labelledby="prior-review-heading">
+            <h3 id="prior-review-heading">2. Review and apply opening balances</h3>
+            <p>Only the prior balance sheet carries forward. Prior-year income stays in the comparison column. Balances entered directly in Opening can be kept by continuing without applying.</p>
+            {priorOpeningApplied && !priorOpeningStale && <p className="prior-status prior-success" role="status">Applied. The prior balance sheet matches Opening.</p>}
+            {(hasPriorOpeningData || priorOpeningApplied) && priorOpeningReview.issue &&
+              <p className="prior-status prior-warning" role="status">{priorOpeningReview.issue} <button type="button" onClick={()=>setTab('balances')}>Open Opening balances</button></p>}
+            {!hasPriorOpeningData && !priorOpeningApplied && <p className="prior-status">Add prior-year balance sheet figures to enable Apply.</p>}
+            <div className="prior-actions">
+              {(!priorOpeningApplied || priorOpeningStale) && <button type="button" className="prior-primary" onClick={applyPriorFS}
+                disabled={(!hasPriorOpeningData && !priorOpeningApplied) || !!priorOpeningReview.issue}>{priorOpeningStale ? 'Reapply opening balances' : 'Apply opening balances'}</button>}
+              <button type="button" onClick={goNext} style={backBtnStyle}>Continue to Banks →</button>
+            </div>
+          </section>
+          <details className="prior-optional">
+            <summary>Prior-year reporting details <span>Optional</span></summary>
+            <p>Used in the draft report only. These fields do not change Opening.</p>
+            <fieldset className="prior-optional-fields" style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
+              <legend>Optional dates from the prior financial statements</legend>
+              <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Copy the actual prior period start and end from the prior accounts. Leave both blank if unknown. The export then uses the prior year only.</p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
+                {['start','end'].map(key => <label key={key} style={{ fontSize: 12 }}>
+                  {key === 'start' ? 'Prior period start' : 'Prior period end'}
+                  <input type="date" disabled={!comparativeScope} value={priorStatutoryPeriod[key]} onChange={e=>updatePriorPeriod(key,e.target.value)} style={{display:'block', width:'100%'}} />
+                </label>)}
               </div>
-            )}
-          </div>
+              {!priorPeriodCheck.valid && <p role="status" style={{ fontSize: 12, color:'var(--prior-fg)' }}>Dates are not used until both are valid, the prior period ends in the selected prior year, and it ends before the current period starts.</p>}
+            </fieldset>
+            <fieldset className="prior-optional-fields" style={{ margin: '0 0 16px', padding: 16, border: '1px solid var(--prior-boundary)', background: 'var(--prior-surface)', borderRadius: 10 }}>
+              <legend>Optional prior cash-flow comparative</legend>
+              <p style={{ fontSize: 12, color: 'var(--prior-muted)' }}>Use the totals in the sourced prior cash-flow statement. Enter outflows as negative amounts. An unconfirmed comparative is not exported.</p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10 }}>
+                {[
+                  ['openingCash', 'Prior opening cash (RM)'],
+                  ['netOperating', 'Prior operating cash flow (RM)'],
+                  ['netInvesting', 'Prior investing cash flow (RM)'],
+                  ['netFinancing', 'Prior financing cash flow (RM)'],
+                  ['closingCash', 'Prior closing cash (RM)'],
+                ].map(([key, label]) => <label key={key} style={{ fontSize: 12 }}>{label}
+                  <input type="number" step="0.01" style={{ display: 'block', width: '100%' }}
+                    value={priorCashFlow[key]} onChange={e => { const value = e.target.value; setPriorCashFlow(prev => ({ ...prev, [key]: value, confirmed: false })); }} />
+                </label>)}
+                <label style={{ fontSize: 12 }}>Prior cash-flow source reference
+                  <input type="text" maxLength={200} style={{ display: 'block', width: '100%' }}
+                    value={priorCashFlow.sourceRef} onChange={e => { const sourceRef = e.target.value; setPriorCashFlow(prev => ({ ...prev, sourceRef, confirmed: false })); }} />
+                </label>
+              </div>
+              <label style={{ display: 'block', marginTop: 10, fontSize: 12 }}>
+                <input type="checkbox" checked={priorCashFlow.confirmed}
+                  onChange={e => { const confirmed = e.target.checked; setPriorCashFlow(prev => ({ ...prev, confirmed, priorYear: priorFSYear })); }} />
+                Confirm these totals against the sourced prior cash-flow statement
+              </label>
+              {priorCashFlow.confirmed && (() => {
+                const evidence = priorBSItems.filter(row => row.id === 'CASH_BANK');
+                const priorCash = priorFinancialEvidence(evidence) ? priorCalc.bank : null;
+                const check = verifyPriorCashFlow(priorCashFlow, priorFSYear, priorCash);
+                return <p role="status" style={{ fontSize: 12, color: check.status === 'verified' ? '#86efac' : '#fda4af' }}>{check.status === 'verified' ? 'Prior cash-flow totals reconcile to prior balance sheet cash.' : check.reason}</p>;
+              })()}
+            </fieldset>
+          </details>
+          </>}
           </div>
         )}
 
@@ -8794,6 +8794,10 @@ export default function App() {
         )}
 
         {/* Balances Tab */}
+        {tab === 'balances' && priorOpeningStale && <div className="prior-opening-warning" role="alert">
+          <strong>Prior-year changes not applied.</strong> Review the carry-forward before generating statements.
+          <button onClick={()=>setTab('priorfs')} style={backBtnStyle}>Review Prior FS →</button>
+        </div>}
         {tab === 'balances' && (
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>

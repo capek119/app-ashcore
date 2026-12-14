@@ -92,3 +92,10 @@ test('preserves an explicit transfer link only within its own workspace', () => 
   assert.deepEqual(a.cashTxs, [voucher]);
   assert.deepEqual(normal(beta).cashTxs, []);
 });
+
+test('prior opening status survives reload only as an explicit carry-forward marker', () => {
+  assert.equal(normal(beta).priorOpeningApplied,false);
+  assert.equal(normal({...beta,priorOpeningApplied:true}).priorOpeningApplied,true);
+  assert.equal(normal({...alpha,priorOpeningApplied:true}).priorOpeningApplied,false);
+  assert.throws(()=>normal({...beta,priorOpeningApplied:'true'}),/priorOpeningApplied/);
+});

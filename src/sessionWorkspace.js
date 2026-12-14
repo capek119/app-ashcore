@@ -63,6 +63,8 @@ export function normalizeWorkspace(data, {
   requireValue(!out.companyType || types.includes(out.companyType), 'companyType');
   requireValue(data.isNewCompany == null || typeof data.isNewCompany === 'boolean', 'isNewCompany');
   out.isNewCompany = data.isNewCompany === true;
+  requireValue(data.priorOpeningApplied == null || typeof data.priorOpeningApplied === 'boolean', 'priorOpeningApplied');
+  out.priorOpeningApplied = !out.isNewCompany && data.priorOpeningApplied === true;
   for (const key of dateFields) {
     requireValue(data[key] == null || data[key] === '' || strictCalendarDate(data[key]), key);
     out[key] = data[key] ?? '';

@@ -93,3 +93,70 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.prior-financial-statements {
+  --prior-sticky-clearance: 110px;
+}
+.prior-workflow-title h2 { font-size: clamp(22px, 3vw, 31px); margin: 0; }
+.prior-workflow-title p, .prior-review p, .prior-optional p {
+  color: var(--prior-muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.prior-nav, .prior-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.prior-nav > div { flex-wrap: wrap; }
+.prior-review, .prior-optional {
+  border: 1px solid var(--prior-boundary);
+  border-radius: 10px;
+  background: var(--prior-surface);
+  padding: 16px;
+  margin: 18px 0;
+}
+.prior-review h3 { margin-top: 0; }
+.prior-actions { justify-content: flex-start; margin-bottom: 0; }
+.prior-primary {
+  background: #067756;
+  color: white;
+  border: 1px solid #67e8bd;
+  border-radius: 7px;
+  padding: 10px 15px;
+  min-height: 42px;
+  font: 650 14px/1.4 system-ui, sans-serif;
+  cursor: pointer;
+}
+.prior-primary:disabled { opacity: .65; cursor: not-allowed; }
+.prior-status, .prior-opening-warning { padding: 12px; border-radius: 6px; background: #29364a; }
+.prior-financial-statements .prior-warning, .prior-opening-warning { background: #3b2d1e; color: #ffdaae; }
+.prior-financial-statements .prior-success { background: #193b33; color: #b2f6d5; }
+.prior-opening-warning { margin-bottom: 12px; }
+.prior-opening-warning button { display: inline-block; margin-inline-start: 8px; }
+.prior-optional summary { font-size: 15px; font-weight: 650; cursor: pointer; }
+.prior-optional summary span { margin-inline-start: 8px; color: var(--prior-muted); font-size: 12px; }
+.prior-financial-statements :is(input,textarea,select,summary,button,section,fieldset) { scroll-margin-top: var(--prior-sticky-clearance); }
+.prior-financial-statements .prior-optional-fields :is(input[type=date],input[type=number],input[type=text]) {
+  min-height: 38px;
+  font-size: 14px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+}
+@media (max-width: 600px) {
+  .prior-financial-statements { --prior-sticky-clearance: 140px; }
+  .prior-nav > div { width: 100%; }
+  .prior-financial-statements :is(input:not([type=checkbox]),select,summary,button) { min-height: 40px; }
+  .prior-financial-statements :is(input:not([type=checkbox]),select) { font-size: 16px !important; }
+  .prior-fs-statements-grid { gap: 12px; }
+  .prior-optional, .prior-review { padding: 12px; }
+}
+@media (max-width: 600px) {
+  .prior-financial-statements .prior-optional-fields :is(input[type=date],input[type=number],input[type=text]) { min-height: 44px; }
+}
+
+.prior-review-link { color: #dbeaff; font-size: 13px; padding: 8px 10px; border-radius: 6px; }
+.prior-review-link:focus-visible, .prior-review:focus-visible { outline: 2px solid var(--prior-focus); outline-offset: 3px; }

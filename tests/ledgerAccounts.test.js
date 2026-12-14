@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {ledgerCode,chartLabelMap,closingTrialBalance,priorOpeningBalances,clearSettlementHint} from '../src/ledgerAccounts.js';
+import {ledgerCode,chartLabelMap,closingTrialBalance,priorOpeningBalances,sameOpeningBalances,clearSettlementHint} from '../src/ledgerAccounts.js';
 test('balanced prior accounts retain two named bank balances and petty cash',()=>{
  const p={bank:80000,share_capital:60000,retained_profits:20000};
  const b=[{name:'Main'},{name:'Reserve'}];
@@ -31,4 +31,13 @@ test('explicit settlement hints honor transaction direction; vague references st
  assert.equal(clearSettlementHint('Receipt from opening customer receivable',18000),'RECEIPT_DEBTOR');
  assert.equal(clearSettlementHint('Receipt from opening customer receivable',-18000),null);
  assert.equal(clearSettlementHint('Transfer to Vendor B',-18000),null);
+});
+
+test('applied openings compare account by account rather than comparing net totals',()=>{
+ const applied={bank_main:70000,bank_reserve:30000,trade_receivables:45000,retained_profits:-145000};
+ assert.equal(sameOpeningBalances(applied,{...applied, cash_on_hand:0}),true);
+ assert.equal(sameOpeningBalances(applied,{...applied, trade_receivables:46000,retained_profits:-146000}),false);
+ assert.equal(sameOpeningBalances(applied,{...applied, bank_main:71000,bank_reserve:29000}),false);
+ assert.equal(sameOpeningBalances(applied,{...applied, bank_main:'not a balance'}),false);
+ assert.equal(sameOpeningBalances(null,applied),false);
 });
