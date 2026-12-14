@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import './ExportCentre.css';
 
-export default function ExportCentre({ framework, onClose, onManage, onStatutory, onKpi, onTax, onDisclosures, onDashboardPdf }) {
+export default function ExportCentre({ framework, onClose, onManage, onStatutory, onKpi, onTax, onDisclosures, onDashboardPdf, onPack }) {
   const [lang,setLang]=useState('EN');
   const ref=useRef(null);
   useEffect(()=>{
@@ -15,6 +15,7 @@ export default function ExportCentre({ framework, onClose, onManage, onStatutory
     {key:'kpi',title:'KPI',description:'Dashboard metrics, profit comparisons and cash-flow charts.',formats:[['print','Print / PDF'],['xlsx','Excel']],send:onKpi},
     ...(onDashboardPdf ? [{key:'dashboard',title:'Dashboard',description:'A printable snapshot of the financial dashboard, with charts and key ratios.',formats:[['print','Print / PDF']],send:(_,language)=>onDashboardPdf(language)}] : []),
     {key:'tax',title:'Tax computation',description:'Malaysian tax working paper and capital allowances. Review before using it to support filing; the app does not submit e-C or MITRS.',formats:[['print','Print / PDF'],['xlsx','Excel']],send:onTax},
+    ...(onPack ? [{key:'internal',title:'Internal review pack',description:'Ten files including the editable workspace and working papers. For internal use only. This is not a reconciliation sign-off.',formats:[['zip','Download ZIP']],send:(_,language)=>onPack(language)}] : []),
   ];
   const keys=(e)=>{
     if(e.key==='Escape'){e.stopPropagation();onClose();return;}

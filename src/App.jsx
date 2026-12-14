@@ -1,3 +1,15 @@
+import { compileReviewPack } from './internalReviewPack.js';
+import RegisterAgeing from './RegisterAgeing.jsx';
+import { hasSettlementHistory, settlementSession, sessionPayload } from './settlementSession.js';
+import {exportOpenItems,csvCell} from './openItemExport.js';
+import OfflineMonthlyClose from './OfflineMonthlyClose.jsx';
+import {normalizeCloseArchives} from './offlineClose.js';
+import CustomerCollections from './CustomerCollections.jsx';
+import { retireAutomaticReceiptLinks, validateReceiptLinks, moneyCents } from './customerCollections.js';
+import { suggestReceiptMatches } from './receiptMatching.js';
+import { signedStatementAmount } from './collectionBankAmount.js';
+import './customerCollections.css';
+import { cashBookSchedule } from './cashBookSchedule.js';
 import { blankPriorPeriod, checkPriorPeriod, priorPeriodScope } from './statutoryLayout.js';
 import React, { useState, useRef } from 'react';
 import * as XLSX from 'xlsx';
@@ -1147,6 +1159,7 @@ const parseCSVText = (text, fileName, bankAccount, month, period) => {
   // V10: Detect column structure from header row
   let dateCol = 0, descCol = 1, debitCol = 2, creditCol = 3, amountCol = -1;
   let headerDetected = false;
+  let explicitDebit=false,explicitCredit=false;
   let dateColumnPriority = -1;
   
   // First pass: try to detect header row and column positions
@@ -1163,8 +1176,8 @@ const parseCSVText = (text, fileName, bankAccount, month, period) => {
         } else if (c.includes('description') || c.includes('penerangan') || c.includes('transaction') || c.includes('particulars')) {
           descCol = idx;
         }
-        if (c.includes('debit') || c.includes('withdrawal') || c.includes('pengeluaran')) debitCol = idx;
-        if (c.includes('credit') || c.includes('deposit') || c.includes('masuk')) creditCol = idx;
+        if (c.includes('debit') || c.includes('withdrawal') || c.includes('pengeluaran')) {debitCol = idx;explicitDebit=true;}
+        if (c.includes('credit') || c.includes('deposit') || c.includes('masuk')) {creditCol = idx;explicitCredit=true;}
         if (c.includes('amount') || c.includes('jumlah') || c.includes('amaun')) amountCol = idx;
       });
       headerDetected = true;
@@ -1269,35 +1282,15 @@ const parseCSVText = (text, fileName, bankAccount, month, period) => {
       return isNaN(val) ? 0 : Math.abs(val);
     };
     
-    // V10 FIX: ONLY use specific debit/credit columns - do NOT scan description for amounts
-    // This prevents double-counting when description contains "10.00" and credit column has "10"
-    if (cells.length > Math.max(debitCol, creditCol)) {
-      debit = parseAmount(cells[debitCol]);
-      credit = parseAmount(cells[creditCol]);
+    const signedAmount=signedStatementAmount({cells,amountCol,explicitDebit,explicitCredit});
+    if(signedAmount){
+      debit=signedAmount.debit;
+      credit=signedAmount.credit;
+    } else if (amountCol<0 || explicitDebit || explicitCredit) {
+      if((explicitDebit || (!headerDetected && cells.length>Math.max(debitCol,creditCol))) && cells.length>debitCol)debit=parseAmount(cells[debitCol]);
+      if((explicitCredit || (!headerDetected && cells.length>Math.max(debitCol,creditCol))) && cells.length>creditCol)credit=parseAmount(cells[creditCol]);
     }
-    
-    // V10: If single amount column detected (not debit/credit columns)
-    if (amountCol >= 0 && amountCol !== debitCol && amountCol !== creditCol && 
-        cells.length > amountCol && debit === 0 && credit === 0) {
-      const amt = parseAmount(cells[amountCol]);
-      if (amt > 0) {
-        // Check if it's debit or credit based on keywords in description only (not entire line)
-        const isDebit = /\b(dr|debit|withdrawal|payment|paid|pengeluaran|keluar)\b/i.test(desc);
-        const isCredit = /\b(cr|credit|deposit|received|masuk|terima)\b/i.test(desc);
-        if (isDebit) debit = amt;
-        else if (isCredit) credit = amt;
-        else {
-          // Check for negative sign or brackets in the amount cell
-          const rawAmt = (cells[amountCol] || '').trim();
-          if (rawAmt.startsWith('-') || rawAmt.startsWith('(')) {
-            debit = amt;
-          } else {
-            credit = amt;
-          }
-        }
-      }
-    }
-    
+
     // V10 FIX: Only use fallback scanning if header detection failed AND no amounts found
     // This is a last resort for non-standard CSV formats
     if (debit === 0 && credit === 0 && !headerDetected) {
@@ -1486,6 +1479,7 @@ export default function App() {
   const [suggestedObFromBank, setSuggestedObFromBank] = useState({});
   const [res, setRes] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [packing, setPacking] = useState(false);
   const [logs, setLogs] = useState([]);
   const [newOb, setNewOb] = useState({ acc: '', amt: '' });
   const fileRef = useRef(null);
@@ -2038,12 +2032,63 @@ export default function App() {
   const [inventoryLedger, setInventoryLedger] = useState([
     // { id, itemCode, description, qty, unitCost, totalCost, category }
   ]);
-  const [tradeReceivables, setTradeReceivables] = useState([
+  const [rawTradeReceivables, setTradeReceivables] = useState([
     // { id, customerName, invoiceNo, invoiceDate, dueDate, amount, paid, balance }
   ]);
-  const [tradePayables, setTradePayables] = useState([
+  const [customerReceiptLinks, setCustomerReceiptLinks] = useState([]);
+  const receiptContext = React.useMemo(()=>({links:customerReceiptLinks,transactions:txs,invoices:rawTradeReceivables,
+    period:bankReportingPeriod,banks}),[customerReceiptLinks,txs,rawTradeReceivables,bankReportingPeriod?.start,bankReportingPeriod?.end,banks]);
+  const receiptState = React.useMemo(()=>validateReceiptLinks(receiptContext),[receiptContext]);
+  const tradeReceivables = React.useMemo(()=>rawTradeReceivables.map(row=>{
+    const amount=receiptState.paid.get(String(row.id));
+    return amount ? {...row,paid:(moneyCents(row.paid||0)+amount)/100} : row;
+  }),[rawTradeReceivables,receiptState]);
+  const customerCollectionIssues = React.useMemo(()=>{
+    const errors=[...receiptState.issues];
+    if(!rawTradeReceivables.some(row=>row.importKind) && !customerReceiptLinks.length)return errors;
+    const opening=rawTradeReceivables.filter(row=>row.importKind==='opening');
+    if(opening.length){
+      const openingDetail=opening.reduce((sum,row)=>sum+(moneyCents(row.amount)||0),0);
+      if(openingDetail!==(moneyCents(ob.trade_receivables)||0))errors.push('Imported opening invoice detail must equal opening trade receivables in the GL.');
+    }
+    const unmatched=new Set(txs.map((tx,index)=>FSEngine.resolveClassification(tx).code==='RECEIPT_DEBTOR' &&
+      !receiptState.byIndex.has(index) && Number(tx.amount)>0 ? index : -1).filter(index=>index>=0));
+    const matches=suggestReceiptMatches({invoices:rawTradeReceivables,transactions:txs,period:bankReportingPeriod,classify:tx=>FSEngine.resolveClassification(tx).code});
+    for(const m of matches)if(m.explicitRefs && !receiptState.byIndex.has(m.bankIndex))unmatched.add(m.bankIndex);
+    if(unmatched.size)errors.push(`${unmatched.size} possible customer receipt(s) still need review. Allocate them or correct the bank classification before generating statements.`);
+    return errors;
+  },[receiptState,rawTradeReceivables,customerReceiptLinks,ob.trade_receivables,txs,bankReportingPeriod?.start,bankReportingPeriod?.end]);
+  const [rawTradePayables, setTradePayables] = useState([
     // { id, supplierName, invoiceNo, invoiceDate, dueDate, amount, paid, balance }
   ]);
+  const [supplierPaymentLinks, setSupplierPaymentLinks] = useState([]);
+  const [offlineCloseArchives,setOfflineCloseArchives]=useState([]);
+  const supplierContext=React.useMemo(()=>({links:supplierPaymentLinks,transactions:txs,invoices:rawTradePayables,
+    period:bankReportingPeriod,banks,mode:'supplier',expenseAccounts:invoiceAccounts.AP}),
+    [supplierPaymentLinks,txs,rawTradePayables,bankReportingPeriod?.start,bankReportingPeriod?.end,banks]);
+  const supplierState=React.useMemo(()=>validateReceiptLinks(supplierContext),[supplierContext]);
+  const tradePayables=React.useMemo(()=>rawTradePayables.map(row=>{
+    const paid=supplierState.paid.get(String(row.id));
+    return paid?{...row,paid:(moneyCents(row.paid||0)+paid)/100}:row;
+  }),[rawTradePayables,supplierState]);
+  const allocatedBank = index => receiptState.byIndex.has(index)||supplierState.byIndex.has(index);
+  const bankClassFor = (tx,index) => receiptState.byIndex.has(index)?'RECEIPT_DEBTOR':
+    supplierState.byIndex.has(index)?'PAY_SUPPLIER':FSEngine.resolveClassification(tx).code;
+  const supplierPaymentIssues=React.useMemo(()=>{
+    const errors=[...supplierState.issues];
+    if(!rawTradePayables.some(row=>row.importKind) && !supplierPaymentLinks.length)return errors;
+    const opening=rawTradePayables.filter(row=>row.importKind==='opening');
+    if(opening.length&&opening.reduce((sum,row)=>sum+(moneyCents(row.amount)||0),0)!==-(moneyCents(ob.trade_payables)||0))
+      errors.push('Imported opening supplier bills must equal opening trade payables in the GL.');
+    const tagged=txs.map(tx=>{const code=FSEngine.resolveClassification(tx).code;return {...tx,amount:-Number(tx.amount),
+      candidateCode: code==='PAY_SUPPLIER'?'RECEIPT_DEBTOR':invoiceAccounts.AP.has(code.toLowerCase())?'SALES':code};});
+    const unmatched=new Set(tagged.map((t,index)=>t.candidateCode==='RECEIPT_DEBTOR'&&Number(t.amount)>0&&!supplierState.byIndex.has(index)?index:-1).filter(i=>i>=0));
+    const matches=suggestReceiptMatches({invoices:rawTradePayables.map(row=>({...row,customerName:row.supplierName})),
+      transactions:tagged,period:bankReportingPeriod,classify:t=>t.candidateCode});
+    for(const m of matches)if(m.explicitRefs&&!supplierState.byIndex.has(m.bankIndex))unmatched.add(m.bankIndex);
+    if(unmatched.size)errors.push(`${unmatched.size} possible supplier payment(s) still need review. Allocate them or correct the bank classification before generating statements.`);
+    return errors;
+  },[supplierState,rawTradePayables,supplierPaymentLinks,ob.trade_payables,txs,bankReportingPeriod?.start,bankReportingPeriod?.end]);
   const [otherDebtors, setOtherDebtors] = useState([
     // { id, description, type, amount, remarks }
     // Types: 'DEPOSIT', 'PREPAID', 'ADVANCE', 'LOAN_RECEIVABLE', 'OTHER'
@@ -2399,10 +2444,11 @@ export default function App() {
   };
   
   const updateReceivable = (id, field, value) => {
+    if (receiptState.linkedIds.has(String(id))) return;
     setTradeReceivables(prev => prev.map(item => item.id === id ? { ...item, [field]: value } : item));
   };
   
-  const removeReceivable = (id) => setTradeReceivables(prev => prev.filter(item => item.id !== id));
+  const removeReceivable = (id) => { if(!receiptState.linkedIds.has(String(id)))setTradeReceivables(prev => prev.filter(item => item.id !== id)); };
   
   const addPayable = () => {
     const id = `ap_${Date.now()}`;
@@ -2412,10 +2458,11 @@ export default function App() {
   };
   
   const updatePayable = (id, field, value) => {
+    if(supplierState.linkedIds.has(String(id)))return;
     setTradePayables(prev => prev.map(item => item.id === id ? { ...item, [field]: value } : item));
   };
   
-  const removePayable = (id) => setTradePayables(prev => prev.filter(item => item.id !== id));
+  const removePayable = (id) => {if(!supplierState.linkedIds.has(String(id)))setTradePayables(prev => prev.filter(item => item.id !== id));};
   
   // Other Debtors helper functions
   const addOtherDebtor = () => {
@@ -3472,7 +3519,7 @@ export default function App() {
   };
 
   const rmTx = (i) => setTxs(prev => prev.filter((_, j) => j !== i));
-  const updateTx = (i, field, val) => setTxs(prev => prev.map((tx, j) => j === i ? { ...tx, [field]: field === 'amount' ? parseFloat(val) || 0 : val } : tx));
+  const updateTx = (i, field, val) => !allocatedBank(i) && setTxs(prev => prev.map((tx, j) => j === i ? { ...tx, [field]: field === 'amount' ? parseFloat(val) || 0 : val } : tx));
 
   // ============================================
   // SNAPSHOT & ADJUSTMENT HELPERS
@@ -3945,17 +3992,17 @@ export default function App() {
 
   const reportInputKey = React.useMemo(() => JSON.stringify([
     txs, cashTxs, banks, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
-    tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger,
+    tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger, customerReceiptLinks, supplierPaymentLinks,
     shortTermBorrowings, longTermBorrowings, caScheduleItems,
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
     companyType, companyName, companyRegNo, accountingStandard, priorFSYear, priorCashFlow, taxSettings, smeQualified, enterpriseTaxProfile
   ]), [txs, cashTxs, banks, manualJournals, ob, priorISItems, priorBSItems, ppeRegister, inventoryLedger,
-    tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger,
+    tradeReceivables, tradePayables, otherDebtors, otherCreditors, cashBankLedger, customerReceiptLinks, supplierPaymentLinks,
     shortTermBorrowings, longTermBorrowings, caScheduleItems,
     currentYear, financialYearEnd, reportingPeriodStart, reportingPeriodEnd, isNewCompany,
     companyType, companyName, companyRegNo, accountingStandard, priorFSYear, priorCashFlow, taxSettings, smeQualified, enterpriseTaxProfile]);
   const [generatedFrom, setGeneratedFrom] = useState(null);
-  const reportsCurrent = !!res && !priorOpeningStale && generatedFrom === reportInputKey;
+  const reportsCurrent = !!res && !priorOpeningStale && !customerCollectionIssues.length && !supplierPaymentIssues.length && generatedFrom === reportInputKey;
   const stockErrors = inventoryLedger.flatMap((row,i) =>
     [row.qty,row.unitCost].some(v=>v == null || String(v).trim()==='' || !Number.isFinite(Number(v)) || Number(v)<0)
       ? [(row.itemCode || 'Row '+(i+1))+' — enter a quantity and unit cost of zero or more.'] : []);
@@ -3973,6 +4020,8 @@ export default function App() {
         ? [label+' · '+(row.invoiceNo||'Row '+(i+1))+' — allocate only the amount due. Record excess separately as an advance.'] : [];
     }));
   const reportReady = reportsCurrent && !res.postingIssues?.length && !res.controlIssues?.length;
+  const packVersion = useRef(null);
+  packVersion.current = reportReady ? reportInputKey : null;
   const closeMessage = !reportsCurrent ? 'Regenerate statements from Opening to see current balances.' :
     'Resolve posting and reconciliation issues in Journal Entries before exporting.';
   const registerNames=['Overview','Customers','Suppliers','Other debtors','Other creditors','Inventory','Fixed assets','Cash & bank','Loans','Adjustments'];
@@ -4000,9 +4049,11 @@ export default function App() {
   const run = () => {
     if (busy || sessionLoadLock.current) return;
     if (priorOpeningStale) { setTab('priorfs'); return; }
+    if (customerCollectionIssues.length) {setRegister('Customers');setTab('subledger');return;}
+    if (supplierPaymentIssues.length) {setRegister('Suppliers');setTab('subledger');return;}
     const epoch = workspaceEpoch.current;
     const period = bankReportingPeriod;
-    const allTxs = [...txs, ...cashTxs];
+    const allTxs = [...receiptState.transactions.map((tx,i)=>supplierState.byIndex.has(i)?supplierState.transactions[i]:tx), ...cashTxs];
     if (!period) {
       alert('Set a valid reporting period before generating financial statements.');
       return;
@@ -4256,14 +4307,14 @@ export default function App() {
   };
 
   // Excel export helper (most reliable in-browser method)
-  const downloadXlsx = (wb, filename) => {
+  const downloadXlsx = (wb, filename, writer = downloadBlob) => {
     try {
       // Use array type instead of writeFile for better compatibility
       const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
       const blob = new Blob([wbout], { 
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' 
       });
-      downloadBlob(blob, filename);
+      writer(blob, filename);
       return true;
     } catch (err) {
       console.error('Excel export error:', err);
@@ -4933,7 +4984,7 @@ export default function App() {
   };
 
   // Generate Management Pack PowerPoint
-  const generateManagementPackPPTX = async (model, lang) => {
+  const generateManagementPackPPTX = async (model, lang, writer = downloadBlob) => {
     const isEN = lang !== 'BM';
     const { meta, is, bs, ratios, expenses, arAgeing, apAgeing } = model;
     const { fmtNum, fmtPct, fmtK } = model.helpers;
@@ -5040,7 +5091,7 @@ export default function App() {
       const fileName = `${(meta.companyName || 'Company').replace(/[^a-zA-Z0-9]/g, '_')}_MgmtPack_${meta.year}_${lang}.pptx`;
       const buffer = await pptx.write('arraybuffer');
       const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
-      downloadBlob(blob, fileName);
+      writer(blob, fileName);
       setLogs(prev => [...prev, { t: 'ok', m: `✓ Management Pack PPTX downloaded (${lang})` }]);
       setShowExportModal(false);
     } catch (err) {
@@ -5054,7 +5105,7 @@ export default function App() {
   // ===================== END FULL FS EXPORT PATCH =====================
 
   // Native Excel draft has the same values, signs and absent comparatives as HTML/Word/PDF.
-  const generateExcelFS = (lang) => {
+  const generateExcelFS = (lang, writer = downloadBlob) => {
     const model = getStatutoryDraft(lang);
     if (!model) return;
     const wb = XLSX.utils.book_new();
@@ -5068,7 +5119,7 @@ export default function App() {
       XLSX.utils.book_append_sheet(wb, sheet, item.name);
     }
     const fileName = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_') + '_FS_' + model.years.current + '_' + lang + '.xlsx';
-    if (!downloadXlsx(wb, fileName)) {
+    if (!downloadXlsx(wb, fileName, writer)) {
       alert('The draft workbook could not be downloaded.');
       return;
     }
@@ -5077,11 +5128,11 @@ export default function App() {
   };
 
   // Download the same HTML used by the draft PDF preview.
-  const exportFullFS = (lang) => {
+  const exportFullFS = (lang, writer = downloadBlob) => {
     const html = generateFullFS(lang);
     if (!html) return;
     const filename = (companyName || 'Financial_Statements').replace(/[^a-zA-Z0-9]/g, '_') + '_FS_' + currentYear + '_' + lang + '.html';
-    downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), filename);
+    writer(new Blob([html], { type: 'text/html;charset=utf-8' }), filename);
     setShowExportModal(false);
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Draft FS HTML downloaded (${lang})` }]);
   };
@@ -5099,10 +5150,10 @@ export default function App() {
       if (model) { setShowExportModal(false); generateManagementPackPPTX(model, lang); }
     } else previewReport(generateManagementAccountsHtml(lang));
   };
-  const exportStatutoryReport = async (format, lang) => {
+  const exportStatutoryReport = async (format, lang, writer = downloadBlob) => {
     if (!reportReady) return;
-    if (format === 'xlsx') return generateExcelFS(lang);
-    if (format === 'html') return exportFullFS(lang);
+    if (format === 'xlsx') return generateExcelFS(lang,writer);
+    if (format === 'html') return exportFullFS(lang,writer);
     if (format === 'word') {
       const model = getStatutoryDraft(lang);
       if (!model) return;
@@ -5110,7 +5161,7 @@ export default function App() {
       try {
         const { buildStatutoryWordBlob } = await import('./statutoryWord.js');
         const blob = await buildStatutoryWordBlob(model);
-        downloadBlob(blob, `${name}_FS_${currentYear}_${lang}.docx`);
+        writer(blob, `${name}_FS_${currentYear}_${lang}.docx`);
         setShowExportModal(false);
       } catch (error) {
         console.error('Statutory Word export failed:', error);
@@ -5131,7 +5182,7 @@ export default function App() {
   const exportDashboardPdf = (lang = 'EN') => {
     if (!reportReady) return alert(closeMessage); else previewReport(renderDashboardExportHtml({...dashboardOptions(),lang}));
   };
-  const exportKpiReport = (format, lang) => {
+  const exportKpiReport = (format, lang, writer = downloadBlob) => {
     if (!reportReady) return;
     const model = kpiReportData({result:res,hasPrior:priorManagementAvailable(priorISItems),companyName,
       period:managementPeriodLabel(bankReportingPeriod), currentYear, priorYear:priorFSYear,lang});
@@ -5141,12 +5192,12 @@ export default function App() {
       sheet['!cols'] = [{wch:53},{wch:26},{wch:23}];
       XLSX.utils.book_append_sheet(book,sheet,'KPI');
       const name = (companyName || 'Ashcore').replace(/[^a-zA-Z0-9]/g, '_');
-      if (!downloadXlsx(book,`${name}_KPI_${currentYear}_${lang}.xlsx`)) { alert('The KPI workbook could not be downloaded.'); return; }
+      if (!downloadXlsx(book,`${name}_KPI_${currentYear}_${lang}.xlsx`,writer)) { alert('The KPI workbook could not be downloaded.'); return; }
       setShowExportModal(false);
     } else previewReport(renderKpiReport(model));
   };
 
-  const exportTaxComputation = (format, lang = 'EN') => {
+  const exportTaxComputation = (format, lang = 'EN', writer = downloadBlob) => {
     if (!reportReady) {
       alert('Regenerate financial statements before exporting the tax working paper.');
       return;
@@ -5176,7 +5227,7 @@ export default function App() {
         }
         const safeEntity = (companyName || 'Ashcore').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 65);
         const filename = `${safeEntity}_YA${currentYear}_Tax_Working_Paper_${lang}.xlsx`;
-        downloadBlob(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })],
+        writer(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })],
           { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), filename);
       } else return;
       setShowExportModal(false);
@@ -5209,25 +5260,19 @@ export default function App() {
   // ============================================
   
   // Export to CSV
-  const exportToCSV = (data, headers, filename) => {
+  const exportToCSV = (data, headers, filename, writer = downloadBlob) => {
     const csvContent = [
-      headers.join(','),
-      ...data.map(row => row.map(cell => {
-        const str = String(cell ?? '');
-        if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-          return `"${str.replace(/"/g, '""')}"`;
-        }
-        return str;
-      }).join(','))
+      headers.map(csvCell).join(','),
+      ...data.map(row=>row.map(csvCell).join(','))
     ].join('\n');
     
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    downloadBlob(blob, `${filename}.csv`);
+    writer(blob, `${filename}.csv`);
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Exported ${filename}.csv` }]);
   };
 
   // Export to Excel (fixed version using downloadXlsx helper)
-  const exportToExcel = (data, headers, filename, sheetName = 'Sheet1') => {
+  const exportToExcel = (data, headers, filename, sheetName = 'Sheet1', writer = downloadBlob) => {
     const wsData = [headers, ...data];
     const ws = XLSX.utils.aoa_to_sheet(wsData);
     
@@ -5246,7 +5291,7 @@ export default function App() {
     XLSX.utils.book_append_sheet(wb, ws, sheetName.substring(0, 31));
     
     // Use reliable download method
-    if (downloadXlsx(wb, `${filename}.xlsx`)) {
+    if (downloadXlsx(wb, `${filename}.xlsx`, writer)) {
       setLogs(prev => [...prev, { t: 'ok', m: `✓ Exported ${filename}.xlsx` }]);
     } else {
       setLogs(prev => [...prev, { t: 'error', m: `✗ Failed to export ${filename}.xlsx` }]);
@@ -5254,11 +5299,11 @@ export default function App() {
   };
 
   // Generic export function that handles both formats
-  const exportData = (data, headers, filename, sheetName, format = 'xlsx') => {
+  const exportData = (data, headers, filename, sheetName, format = 'xlsx', writer = downloadBlob) => {
     if (format === 'csv') {
-      exportToCSV(data, headers, filename);
+      exportToCSV(data, headers, filename, writer);
     } else {
-      exportToExcel(data, headers, filename, sheetName);
+      exportToExcel(data, headers, filename, sheetName, writer);
     }
   };
 
@@ -5347,54 +5392,14 @@ export default function App() {
     exportData(data, headers, `Inventory_Ledger_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Inventory', format);
   };
 
-  // Export Trade Receivables
+  // The registers and exported ageing use the same approved allocations.
   const exportTradeReceivables = (format = 'xlsx') => {
-    const headers = ['GL Code', 'Invoice No', 'Customer Name', 'Invoice Date', 'Due Date', 'Amount (RM)', 'Status', 'Aging (Days)'];
-    const today = new Date();
-    const data = tradeReceivables.map((inv, i) => {
-      const dueDate = new Date(inv.dueDate);
-      const aging = Math.floor((today - dueDate) / (1000 * 60 * 60 * 24));
-      return [
-        '1600',
-        inv.invoiceNo || `INV-${String(i + 1).padStart(4, '0')}`,
-        inv.customerName,
-        inv.invoiceDate,
-        inv.dueDate,
-        parseFloat(inv.amount) || 0,
-        inv.status || 'Outstanding',
-        aging > 0 ? aging : 0
-      ];
-    });
-    
-    const totalAmount = data.reduce((sum, row) => sum + (parseFloat(row[5]) || 0), 0);
-    data.push(['', '', 'TOTAL', '', '', totalAmount, '', '']);
-    
-    exportData(data, headers, `Trade_Receivables_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'AR', format);
+    const {headers,data}=exportOpenItems(tradeReceivables,bankReportingPeriod?.end,'customer');
+    exportData(data,headers,`Trade_Receivables_${companyName.replace(/\s+/g, '_')}_${currentYear}`,'AR',format);
   };
-
-  // Export Trade Payables
   const exportTradePayables = (format = 'xlsx') => {
-    const headers = ['GL Code', 'Invoice No', 'Supplier Name', 'Invoice Date', 'Due Date', 'Amount (RM)', 'Status', 'Aging (Days)'];
-    const today = new Date();
-    const data = tradePayables.map((inv, i) => {
-      const dueDate = new Date(inv.dueDate);
-      const aging = Math.floor((today - dueDate) / (1000 * 60 * 60 * 24));
-      return [
-        '2600',
-        inv.invoiceNo || `BILL-${String(i + 1).padStart(4, '0')}`,
-        inv.supplierName,
-        inv.invoiceDate,
-        inv.dueDate,
-        parseFloat(inv.amount) || 0,
-        inv.status || 'Outstanding',
-        aging > 0 ? aging : 0
-      ];
-    });
-    
-    const totalAmount = data.reduce((sum, row) => sum + (parseFloat(row[5]) || 0), 0);
-    data.push(['', '', 'TOTAL', '', '', totalAmount, '', '']);
-    
-    exportData(data, headers, `Trade_Payables_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'AP', format);
+    const {headers,data}=exportOpenItems(tradePayables,bankReportingPeriod?.end,'supplier');
+    exportData(data,headers,`Trade_Payables_${companyName.replace(/\s+/g, '_')}_${currentYear}`,'AP',format);
   };
 
   // Export Other Debtors
@@ -5431,27 +5436,25 @@ export default function App() {
     exportData(data, headers, `Other_Creditors_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Other Creditors', format);
   };
 
-  // Export Cash & Bank Ledger
+  // The same book schedule drives the screen and both export routes.
+  const cashBookRows = () => cashBookSchedule({
+    tb: reportsCurrent ? res.tb : null,
+    balanceSheetCash: reportsCurrent ? res.bs.cash : null,
+    period: bankReportingPeriod,
+    bankNames: new Map(banks.map(bank => [`bank_${bank.name.toLowerCase().replace(/\s+/g, '_')}`, bank.name])),
+    bankNumber: new Map(banks.map(bank => [`bank_${bank.name.toLowerCase().replace(/\s+/g, '_')}`, bank.accNo])),
+    ruleType: key => FSEngine.rules[key.toUpperCase()]?.type,
+    codeFor: chartCodeFor,
+  });
+
   const exportCashBankLedger = (format = 'xlsx') => {
-    const headers = ['GL Code', 'Bank Name', 'Account Number', 'Opening Balance (RM)', 'Closing Balance (RM)'];
-    const data = cashBankLedger.map((bank, i) => [
-      '1900',
-      bank.bankName,
-      bank.accountNo || '-',
-      parseFloat(bank.openingBalance) || 0,
-      parseFloat(bank.closingBalance) || 0
-    ]);
-    
-    const totalOpening = data.reduce((sum, row) => sum + (parseFloat(row[3]) || 0), 0);
-    const totalClosing = data.reduce((sum, row) => sum + (parseFloat(row[4]) || 0), 0);
-    data.push(['', 'TOTAL', '', totalOpening, totalClosing]);
-    
+    const [headers, ...data] = cashBookRows();
     exportData(data, headers, `Cash_Bank_Ledger_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Cash & Bank', format);
   };
 
   // Export All Subledgers to single Excel file with multiple sheets
   // V9: Uses persistent assetId and includes disposal/CA fields
-  const exportAllSubledgersExcel = () => {
+  const exportAllSubledgersExcel = (writer = downloadBlob) => {
     const wb = XLSX.utils.book_new();
     const currentYearNum = parseInt(currentYear) || new Date().getFullYear();
     
@@ -5489,24 +5492,10 @@ export default function App() {
     const invWs = XLSX.utils.aoa_to_sheet([invHeaders, ...invData]);
     XLSX.utils.book_append_sheet(wb, invWs, 'Inventory');
 
-    // Trade Receivables
-    const arHeaders = ['GL Code', 'Invoice No', 'Customer', 'Invoice Date', 'Due Date', 'Amount', 'Status', 'Aging'];
-    const today = new Date();
-    const arData = tradeReceivables.map((inv, i) => {
-      const aging = Math.max(0, Math.floor((today - new Date(inv.dueDate)) / (1000 * 60 * 60 * 24)));
-      return ['1600', inv.invoiceNo || `INV-${String(i + 1).padStart(4, '0')}`, inv.customerName, inv.invoiceDate, inv.dueDate, parseFloat(inv.amount) || 0, inv.status || 'Outstanding', aging];
-    });
-    const arWs = XLSX.utils.aoa_to_sheet([arHeaders, ...arData]);
-    XLSX.utils.book_append_sheet(wb, arWs, 'Trade Receivables');
-    
-    // Trade Payables
-    const apHeaders = ['GL Code', 'Invoice No', 'Supplier', 'Invoice Date', 'Due Date', 'Amount', 'Status', 'Aging'];
-    const apData = tradePayables.map((inv, i) => {
-      const aging = Math.max(0, Math.floor((today - new Date(inv.dueDate)) / (1000 * 60 * 60 * 24)));
-      return ['2600', inv.invoiceNo || `BILL-${String(i + 1).padStart(4, '0')}`, inv.supplierName, inv.invoiceDate, inv.dueDate, parseFloat(inv.amount) || 0, inv.status || 'Outstanding', aging];
-    });
-    const apWs = XLSX.utils.aoa_to_sheet([apHeaders, ...apData]);
-    XLSX.utils.book_append_sheet(wb, apWs, 'Trade Payables');
+    const arBook=exportOpenItems(tradeReceivables,bankReportingPeriod?.end,'customer');
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([arBook.headers,...arBook.data]),'Trade Receivables');
+    const apBook=exportOpenItems(tradePayables,bankReportingPeriod?.end,'supplier');
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([apBook.headers,...apBook.data]),'Trade Payables');
     
     // Other Debtors
     const odHeaders = ['GL Code', 'Reference', 'Description', 'Type', 'Amount'];
@@ -5521,14 +5510,12 @@ export default function App() {
     XLSX.utils.book_append_sheet(wb, ocWs, 'Other Creditors');
     
     // Cash & Bank
-    const cbHeaders = ['GL Code', 'Bank Name', 'Account Number', 'Opening Balance', 'Closing Balance'];
-    const cbData = cashBankLedger.map(bank => ['1900', bank.bankName, bank.accountNo || '-', parseFloat(bank.openingBalance) || 0, parseFloat(bank.closingBalance) || 0]);
-    const cbWs = XLSX.utils.aoa_to_sheet([cbHeaders, ...cbData]);
+    const cbWs = XLSX.utils.aoa_to_sheet(cashBookRows());
     XLSX.utils.book_append_sheet(wb, cbWs, 'Cash & Bank');
     
     // Use reliable download method
     const filename = `Subledgers_${(companyName || 'Company').replace(/[^a-zA-Z0-9]/g, '_')}_${currentYear}.xlsx`;
-    if (downloadXlsx(wb, filename)) {
+    if (downloadXlsx(wb, filename, writer)) {
       setLogs(prev => [...prev, { t: 'ok', m: '✓ All subledgers exported to Excel (7 sheets)' }]);
     } else {
       setLogs(prev => [...prev, { t: 'error', m: '✗ Failed to export subledgers to Excel' }]);
@@ -5547,7 +5534,7 @@ export default function App() {
   };
 
   // One account resolver powers both the ledger view and the export. Keep bank accounts and ledger keys distinct.
-  const exportTrialBalance = (format = 'xlsx') => {
+  const exportTrialBalance = (format = 'xlsx', writer = downloadBlob) => {
     if (!reportReady) {
       alert(closeMessage);
       return;
@@ -5555,7 +5542,7 @@ export default function App() {
     const headers = ['GL Code', 'Account Name', 'Ledger Key', 'Opening Debit (RM)', 'Opening Credit (RM)', 'Movement Debit (RM)', 'Movement Credit (RM)', 'Closing Debit (RM)', 'Closing Credit (RM)'];
     const data = closingTrialBalance([...tbGroups.values()], chartCodeFor, accountLabel);
     [...tbGroups.values()].forEach((row,i)=>{data[i][2]=row.keys.join(' + ');});
-    exportData(data, headers, `Trial_Balance_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Trial Balance', format);
+    exportData(data, headers, `Trial_Balance_${companyName.replace(/\s+/g, '_')}_${currentYear}`, 'Trial Balance', format, writer);
   };
 
   const exportChartOfAccounts = (format = 'xlsx') => {
@@ -5571,7 +5558,12 @@ export default function App() {
   };
 
   // Save entire session to file
-  const saveSession = () => {
+  const advancedSession = hasSettlementHistory({
+    customerReceiptLinks, supplierPaymentLinks, offlineCloseArchives,
+    tradeReceivables: rawTradeReceivables, tradePayables: rawTradePayables,
+  });
+  const saveSession = (rollback = false, writer = downloadBlob) => {
+    if (rollback && (!reportReady || !advancedSession)) return;
     const sessionData = {
       version: SESSION_VERSION,
       workspaceId,
@@ -5611,8 +5603,11 @@ export default function App() {
       // Subledger data
       ppeRegister,
       inventoryLedger,
-      tradeReceivables,
-      tradePayables,
+      tradeReceivables: rawTradeReceivables,
+      customerReceiptLinks,
+      tradePayables: rawTradePayables,
+      supplierPaymentLinks,
+      offlineCloseArchives,
       otherDebtors,
       otherCreditors,
       cashBankLedger,
@@ -5634,13 +5629,17 @@ export default function App() {
       res
     };
     
-    const jsonStr = JSON.stringify(sessionData, null, 2);
+    const compatibility = rollback ? {
+      txs: receiptState.transactions.map((tx,i)=>supplierState.byIndex.has(i)?supplierState.transactions[i]:tx),
+      tradeReceivables, tradePayables,
+    } : null;
+    const jsonStr = JSON.stringify(settlementSession(sessionData,compatibility), null, 2);
     
     // Try download first
     try {
       const blob = new Blob([jsonStr], { type: 'application/json' });
-      const fileName = (companyName || 'fs-session').replace(/[^a-zA-Z0-9]/g, '_') + '_FY' + currentYear + '_session.json';
-      downloadBlob(blob, fileName);
+      const fileName = (companyName || 'fs-session').replace(/[^a-zA-Z0-9]/g, '_') + '_FY' + currentYear + (rollback ? '_prior-version_FINANCIAL_COPY.json' : advancedSession ? '_reviewed_session.json' : '_session.json');
+      writer(blob, fileName);
       setLogs(prev => [...prev, { t: 'ok', m: 'Session saved: ' + fileName }]);
     } catch (err) {
       // If download fails, show in preview modal
@@ -5649,10 +5648,46 @@ export default function App() {
     }
   };
 
-  const normalizeSession = data => normalizeWorkspace(data, {
+  const exportInternalReviewPack = async (lang) => {
+    if (!reportReady || packing) return;
+    const epoch = workspaceEpoch.current;
+    const version = packVersion.current;
+    const files = [];
+    const writer = (blob, name) => files.push([name, blob]);
+    setPacking(true);
+    try {
+      saveSession(false, writer);
+      exportTrialBalance('xlsx', writer);
+      exportTrialBalance('csv', writer);
+      exportAllSubledgersExcel(writer);
+      await exportStatutoryReport('xlsx', lang, writer);
+      await exportStatutoryReport('html', lang, writer);
+      await exportStatutoryReport('word', lang, writer);
+      exportKpiReport('xlsx', lang, writer);
+      exportTaxComputation('xlsx', lang, writer);
+      const model = buildManagementPackModel({lang});
+      if (model) await generateManagementPackPPTX(model, lang, writer);
+      const archive = await compileReviewPack(XLSX, files);
+      if (epoch !== workspaceEpoch.current || version !== packVersion.current)
+        throw Error('Workspace changed while building the pack. Regenerate statements and try again.');
+      const name = (companyName || 'Ashcore').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 65);
+      downloadBlob(archive, `${name}_FY${currentYear}_Internal_Review_${lang}.zip`);
+      setLogs(prev => [...prev, {t:'ok', m:'Internal review pack exported (10 files). Cash reconciliation must still be reviewed separately.'}]);
+    } catch (error) {
+      alert(error.message);
+    } finally {
+      setPacking(false);
+    }
+  };
+
+  const normalizeSession = file => {
+    const data=sessionPayload(file);
+    const normalized=normalizeWorkspace(data, {
     types: Object.keys(COMPANY_TYPES), defaultTax: makeDefaultTaxSettings(), defaultSme: EMPTY_SME_REVIEW,
     defaultPriorIS: generateInitialPriorIS(), defaultPriorBS: generateInitialPriorBS(),
-  });
+    });
+    return {...normalized,customerReceiptLinks:retireAutomaticReceiptLinks(data.customerReceiptLinks),supplierPaymentLinks:retireAutomaticReceiptLinks(data.supplierPaymentLinks),offlineCloseArchives:normalizeCloseArchives(data.offlineCloseArchives)};
+  };
 
   // Called only with a fully validated replacement. Never overlay the current
   // entity, prior-year data, or partially specified tax settings.
@@ -5691,7 +5726,10 @@ export default function App() {
     setPpeRegister(data.ppeRegister);
     setInventoryLedger(data.inventoryLedger);
     setTradeReceivables(data.tradeReceivables);
+    setCustomerReceiptLinks(data.customerReceiptLinks);
     setTradePayables(data.tradePayables);
+    setSupplierPaymentLinks(data.supplierPaymentLinks);
+    setOfflineCloseArchives(data.offlineCloseArchives);
     setOtherDebtors(data.otherDebtors);
     setOtherCreditors(data.otherCreditors);
     setCashBankLedger(data.cashBankLedger);
@@ -5814,6 +5852,9 @@ export default function App() {
   return (
     <div style={{ minHeight: '100vh', background: 'linear-gradient(145deg, #111827 0%, #1f2937 100%)', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', color: '#e5e7eb' }}>
       
+      {packing && <div role="status" style={{position:'fixed', inset:0, zIndex:500, display:'grid', placeItems:'center', background:'rgba(17,24,39,.8)'}}>
+        Preparing the private review pack…
+      </div>}
       {/* Hidden file input for loading sessions */}
       <input type="file" ref={loadSessionFile} onChange={loadSession} accept=".json" style={{ display: 'none' }} />
       
@@ -5821,7 +5862,7 @@ export default function App() {
       {showExportModal && reportReady && (
         <ExportCentre framework={statutoryDraftFramework(accountingStandard, companyType)}
           onClose={() => setShowExportModal(false)} onManage={exportManagementReport}
-          onStatutory={exportStatutoryReport} onKpi={exportKpiReport} onTax={exportTaxComputation} onDashboardPdf={exportDashboardPdf}
+          onStatutory={exportStatutoryReport} onKpi={exportKpiReport} onTax={exportTaxComputation} onDashboardPdf={exportDashboardPdf} onPack={exportInternalReviewPack}
           onDisclosures={noteScope ? () => {
             setShowExportModal(false);
             setTab('setup');
@@ -5958,11 +5999,14 @@ export default function App() {
             {/* Save Session */}
             {(companyName || txs.length > 0) && (
               <button 
-                onClick={saveSession} disabled={busy}
+                onClick={() => saveSession()} disabled={busy}
                 style={{ padding: '6px 12px', background: 'rgba(59,130,246,0.15)', border: '1px solid rgba(59,130,246,0.3)', borderRadius: 6, color: '#93c5fd', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}
                 title="Save current session to file"
               >💾 Save</button>
             )}
+            {advancedSession && reportReady && <button type="button" className="ac-link"
+              title="Financial copy for the earlier app. Keep the normal Save file for reviewed allocations, reversals and evidence."
+              onClick={() => saveSession(true)} disabled={busy}>Prior-version financial copy</button>}
             <button onClick={openSampleWorkspace} disabled={busy} style={{ padding: '6px 12px', background: 'rgba(99,102,241,0.15)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 6, color: '#a5b4fc', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Sample</button>
             {(companyName || txs.length > 0 || cashTxs.length > 0) && <button onClick={clearAll} disabled={busy} style={{ padding: '6px 12px', background: 'rgba(239,68,68,0.15)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: 6, color: '#fca5a5', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Clear</button>}
             {res && <button onClick={exp} style={{ padding: '6px 12px', background: 'linear-gradient(135deg, #10b981, #059669)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, fontWeight: 600, cursor: 'pointer' }}>Export</button>}
@@ -7295,17 +7339,17 @@ export default function App() {
                   <span>Date</span><span>Bank</span><span>Description</span><span>Ref</span><span style={{ textAlign: 'right' }}>Amount</span><span>Month</span><span>Class</span><span></span>
                 </div>
                 {txs.map((tx, i) => {
-                  const cls = FSEngine.classify(tx.description, tx.amount);
+                  const code=bankClassFor(tx,i), locked=allocatedBank(i);
                   return (
                     <div key={i} style={{ display: 'grid', gridTemplateColumns: '70px 60px 1fr 60px 80px 50px 50px 20px', gap: 4, padding: '4px 8px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 10 }}>
-                      <input type="date" value={tx.date} onChange={e => updateTx(i, 'date', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 9 }} />
+                      <input type="date" readOnly={locked} value={tx.date} onChange={e => updateTx(i, 'date', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 9 }} />
                       <span style={{ fontSize: 9, color: '#9ca3af' }}>{tx.bankAccount?.substring(0, 6)}</span>
-                      <input value={tx.description} onChange={e => updateTx(i, 'description', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 9 }} />
+                      <input readOnly={locked} value={tx.description} onChange={e => updateTx(i, 'description', e.target.value)} style={{ ...inputStyle, padding: '2px 4px', fontSize: 9 }} />
                       <span style={{ fontSize: 9, color: '#6b7280' }}>{tx.reference?.substring(0, 8)}</span>
-                      <input type="number" value={tx.amount} onChange={e => updateTx(i, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '2px 4px', fontSize: 9, color: tx.amount >= 0 ? '#34d399' : '#f87171' }} />
+                      <input type="number" readOnly={locked} value={tx.amount} onChange={e => updateTx(i, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '2px 4px', fontSize: 9, color: tx.amount >= 0 ? '#34d399' : '#f87171' }} />
                       <span style={{ fontSize: 9, color: '#6b7280' }}>{tx.month}</span>
-                      <span style={{ background: cls.code === 'SUSPENSE' ? 'rgba(251,191,36,0.2)' : 'rgba(139,92,246,0.2)', color: cls.code === 'SUSPENSE' ? '#fbbf24' : '#c4b5fd', padding: '1px 3px', borderRadius: 2, fontSize: 7, textAlign: 'center' }}>{cls.code.substring(0, 5)}</span>
-                      <button onClick={() => rmTx(i)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                      <span style={{ background: code === 'SUSPENSE' ? 'rgba(251,191,36,0.2)' : 'rgba(139,92,246,0.2)', color: code === 'SUSPENSE' ? '#fbbf24' : '#c4b5fd', padding: '1px 3px', borderRadius: 2, fontSize: 7, textAlign: 'center' }} title={locked?"Approved allocation: reverse it in Subledger to edit":"Bank classification"}>{locked?'Linked':code.substring(0, 5)}</span>
+                      <button disabled={locked} onClick={() => rmTx(i)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
                     </div>
                   );
                 })}
@@ -7325,12 +7369,13 @@ export default function App() {
               </div>
             </div>
             
+            {(receiptState.byIndex.size+supplierState.byIndex.size)>0 && <p role="status">Bank rows with an approved allocation are locked here. Reverse the allocation in Subledger to edit them.</p>}
             {/* Classification Summary */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12, marginBottom: 16 }}>
               {(() => {
                 const summary = {};
-                txs.forEach(tx => {
-                  const cls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
+                txs.forEach((tx,i) => {
+                  const cls = bankClassFor(tx,i);
                   if (!summary[cls]) summary[cls] = { count: 0, total: 0 };
                   summary[cls].count++;
                   summary[cls].total += tx.amount;
@@ -7480,7 +7525,7 @@ export default function App() {
                     >✕ Clear</button>
                   )}
                   <span style={{ fontSize: 10, color: '#fbbf24', background: 'rgba(251,191,36,0.1)', padding: '4px 8px', borderRadius: 4 }}>
-                    ⚠ {txs.filter(tx => (tx.classification || FSEngine.classify(tx.description, tx.amount).code) === 'SUSPENSE').length} unclassified
+                    ⚠ {txs.filter((tx,i) => bankClassFor(tx,i) === 'SUSPENSE').length} unclassified
                   </span>
                 </div>
               </div>
@@ -7491,8 +7536,9 @@ export default function App() {
                   <input 
                     type="checkbox"
                     checked={(() => {
-                      const filteredIndices = txs.map((tx, i) => ({ tx, i })).filter(({ tx }) => {
-                        const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
+                      const filteredIndices = txs.map((tx, i) => ({ tx, i })).filter(({tx,i}) => {
+                        if(allocatedBank(i))return false;
+                        const currentCls=bankClassFor(tx,i);
                         const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                         const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                         return matchesFilter && matchesSearch;
@@ -7500,8 +7546,9 @@ export default function App() {
                       return filteredIndices.length > 0 && filteredIndices.every(i => selectedTxIndices.has(i));
                     })()}
                     onChange={(e) => {
-                      const filteredIndices = txs.map((tx, i) => ({ tx, i })).filter(({ tx }) => {
-                        const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
+                      const filteredIndices = txs.map((tx, i) => ({ tx, i })).filter(({tx,i}) => {
+                        if(allocatedBank(i))return false;
+                        const currentCls=bankClassFor(tx,i);
                         const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                         const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                         return matchesFilter && matchesSearch;
@@ -7600,7 +7647,7 @@ export default function App() {
                       onClick={() => {
                         if (!bulkClassification) return;
                         setTxs(prev => prev.map((tx, i) => 
-                          selectedTxIndices.has(i) ? { ...tx, classification: bulkClassification } : tx
+                          selectedTxIndices.has(i) && !allocatedBank(i) ? { ...tx, classification: bulkClassification } : tx
                         ));
                         setSelectedTxIndices(new Set());
                         setBulkClassification('');
@@ -7662,7 +7709,7 @@ export default function App() {
                 {(() => {
                   // Apply filters
                   const filteredTxs = txs.map((tx, i) => ({ ...tx, originalIndex: i })).filter(tx => {
-                    const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
+                    const currentCls = bankClassFor(tx,tx.originalIndex);
                     const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                     const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                     return matchesFilter && matchesSearch;
@@ -7678,15 +7725,15 @@ export default function App() {
 
                   return filteredTxs.map((tx, displayIndex) => {
                     const i = tx.originalIndex;
-                    const autoCls = FSEngine.classify(tx.description, tx.amount);
-                    const currentCls = tx.classification || autoCls.code;
+                    const currentCls=bankClassFor(tx,i),locked=allocatedBank(i);
                     const isSelected = selectedTxIndices.has(i);
                     
                     return (
                       <div key={i} style={{ display: 'grid', gridTemplateColumns: '30px 70px 1fr 100px 120px 30px', gap: 4, padding: '6px 8px', background: isSelected ? 'rgba(99,102,241,0.2)' : (displayIndex % 2 ? 'transparent' : 'rgba(17,24,39,0.3)'), borderRadius: 4, alignItems: 'center', fontSize: 10, borderLeft: currentCls === 'SUSPENSE' ? '3px solid #fbbf24' : (isSelected ? '3px solid #6366f1' : '3px solid transparent') }}>
                         <input
                           type="checkbox"
-                          checked={isSelected}
+                          checked={isSelected&&!locked}
+                          disabled={locked}
                           onChange={(e) => {
                             const newSet = new Set(selectedTxIndices);
                             if (e.target.checked) {
@@ -7702,7 +7749,7 @@ export default function App() {
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={tx.description}>{tx.description}</span>
                         <input 
                           type="number" 
-                          value={tx.amount} 
+                          value={tx.amount} readOnly={locked}
                           onChange={e => updateTx(i, 'amount', e.target.value)}
                           style={{ 
                             ...numInputStyle, 
@@ -7714,7 +7761,7 @@ export default function App() {
                           }} 
                         />
                         <select 
-                          value={currentCls}
+                          value={currentCls} disabled={locked} title={locked?'Approved allocation: reverse it in Subledger to edit':undefined}
                           onChange={e => updateTx(i, 'classification', e.target.value)}
                           style={{ 
                             background: currentCls === 'SUSPENSE' ? 'rgba(251,191,36,0.2)' : 'rgba(99,102,241,0.1)', 
@@ -7726,7 +7773,7 @@ export default function App() {
                           <option value="SUSPENSE">Review: unclassified</option>
                         </select>
                         <button 
-                          onClick={() => setTxs(prev => prev.filter((_, j) => j !== i))}
+                          disabled={locked} onClick={() => setTxs(prev => prev.filter((_, j) => j !== i))}
                           style={{ width: 20, height: 20, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 3, color: '#f87171', cursor: 'pointer', fontSize: 10 }}
                           title="Delete transaction"
                         >×</button>
@@ -7738,8 +7785,8 @@ export default function App() {
               {/* Filter status bar */}
               {(classifyFilter !== 'ALL' || classifySearch) && (
                 <div style={{ padding: '8px 16px', borderTop: '1px solid rgba(75,85,99,0.2)', background: 'rgba(99,102,241,0.1)', fontSize: 10, color: '#a5b4fc' }}>
-                  Showing {txs.filter(tx => {
-                    const currentCls = tx.classification || FSEngine.classify(tx.description, tx.amount).code;
+                  Showing {txs.filter((tx,i) => {
+                    const currentCls=bankClassFor(tx,i);
                     const matchesFilter = classifyFilter === 'ALL' || currentCls === classifyFilter;
                     const matchesSearch = !classifySearch || tx.description.toLowerCase().includes(classifySearch.toLowerCase());
                     return matchesFilter && matchesSearch;
@@ -8006,6 +8053,11 @@ export default function App() {
             </div>
             <nav aria-label="Registers" className="ac-switch">{registerNames.map(name=>
               <button key={name} aria-pressed={register===name} onClick={()=>setRegister(name)}>{name}</button>)}</nav>
+            {register==='Overview' && <OfflineMonthlyClose key={workspaceId} months={reportingPeriodMonths(bankReportingPeriod)}
+              period={bankReportingPeriod} ar={rawTradeReceivables} ap={rawTradePayables} arState={receiptState} apState={supplierState}
+              txs={txs} result={reportsCurrent?res:null} issues={[...customerCollectionIssues,...supplierPaymentIssues]} ready={reportReady}
+              banks={banks} bankStatements={bankStatements} archives={offlineCloseArchives}
+              onArchive={archive=>setOfflineCloseArchives(log=>[...log,archive])} />}
             {register==='Overview' && <div className="ac-note">Choose a register to update its supporting records. Then go to Opening balances and generate the statements to compare each schedule with the ledger.</div>}
             {register==='Loans' && <div className="ac-note">Enter one row per loan. Use principal only for drawdowns and repayments. Record interest separately. These schedules check the ledger and do not create additional payments.</div>}
             {register==='Inventory' && <div className="ac-note">Enter the physical count at year end and cost per unit. A confirmed zero count is valid.</div>}
@@ -8018,7 +8070,7 @@ export default function App() {
               return <div className="ac-note">Open items <b>{fmt(open)}</b> − credits <b>{fmt(credits)}</b> = net <b>{fmt(net)}</b>
                 {gl!==null && <> · GL {fmt(gl)} · Difference {fmt(moneyRound(gl-net))}</>}
                 {credits>0 && <div>Review credits separately. Ageing shows positive open items only.</div>}
-                {!ar && <div>Use schedule only for opening bills. Select an expense account for new credit purchases. Classify payments to trade payables and allocate the amount paid here.</div>}
+                {!ar && <div>Use schedule only for opening bills. Select an expense account for new credit purchases. Use the bank payment queue, not a second manual Paid entry.</div>}
               </div>;
             })()}
             {register==='Adjustments' && <>
@@ -8056,7 +8108,7 @@ export default function App() {
             {register==='Overview' && <>
 
               <div style={{ display: 'flex', flexWrap:'wrap', marginBottom:12, gap: 8, alignItems: 'center' }}>
-                <button onClick={exportAllSubledgersExcel} style={{ padding: '6px 12px', background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, cursor: 'pointer', fontWeight: 600 }}>
+                <button onClick={() => exportAllSubledgersExcel()} style={{ padding: '6px 12px', background: 'linear-gradient(135deg, #059669, #10b981)', border: 'none', borderRadius: 6, color: '#fff', fontSize: 11, cursor: 'pointer', fontWeight: 600 }}>
                   📥 Export All (Excel)
                 </button>
                 <button onClick={exportAllSubledgersCSV} style={{ padding: '6px 12px', background: 'rgba(5,150,105,0.3)', border: '1px solid rgba(16,185,129,0.5)', borderRadius: 6, color: '#34d399', fontSize: 11, cursor: 'pointer', fontWeight: 600 }}>
@@ -8381,9 +8433,14 @@ export default function App() {
                 </header>
 
                 <div style={{ padding: '10px 16px', color: '#b7c2d2', fontSize: 12 }}>
-                  Select a posting account for each new credit invoice or credit note. Opening invoices and documents posted elsewhere stay schedule-only. Classify actual receipts to Trade Receivables and update the Paid amount in the schedule.
+                  Select a posting account for each new credit invoice or credit note. Opening invoices and documents posted elsewhere stay schedule-only. Use the receipt queue to allocate bank collections. Do not enter the same payment manually as Paid.
                   {reportsCurrent && ` Closing AR in trial balance: ${fmt(res.tb.find(row => row.acc === 'trade_receivables')?.cl || 0)}.`}
                 </div>
+                <CustomerCollections key={workspaceId+'|'+bankReportingPeriod?.start+'|'+bankReportingPeriod?.end}
+                  context={receiptContext} state={receiptState} effectiveInvoices={tradeReceivables} revenueAccounts={invoiceAccounts.AR}
+                  classify={tx=>FSEngine.resolveClassification(tx).code} periodKey={workspaceId+'|'+bankReportingPeriod?.start+'|'+bankReportingPeriod?.end}
+                  commitInvoices={rows=>setTradeReceivables(prev=>[...prev,...rows])} commitLinks={setCustomerReceiptLinks} issues={customerCollectionIssues} />
+                <RegisterAgeing context={receiptContext} state={receiptState} />
                 <div className="ac-table-wrap" role="region" aria-label="Customers table" tabIndex={0}>
                   {tradeReceivables.length === 0 ? (
                     <div style={{ padding: '8px 4px', textAlign: 'center', color: '#6b7280', fontSize: 10 }}>No per-customer detail yet. Click "+ Add Customer" to build an ageing schedule.</div>
@@ -8393,20 +8450,21 @@ export default function App() {
                         <span>Customer</span><span>Reference</span><span>Amount (RM)</span><span>Paid (RM)</span><span>Outstanding (RM)</span><span></span>
                       </div>
                       {tradeReceivables.map((item, i) => {
+                        const locked=receiptState.linkedIds.has(String(item.id));
                         const balance = (parseFloat(item.amount) || 0) - (parseFloat(item.paid) || 0);
                         return (
                           <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
-                            <input aria-label="Customer" value={item.customerName} onChange={e => updateReceivable(item.id, 'customerName', e.target.value)} placeholder="Customer" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input aria-label="Document reference" value={item.invoiceNo} onChange={e => updateReceivable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updateReceivable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <input aria-label="Paid (RM)" type="number" value={item.paid} onChange={e => updateReceivable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input readOnly={locked} aria-label="Customer" value={item.customerName} onChange={e => updateReceivable(item.id, 'customerName', e.target.value)} placeholder="Customer" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input readOnly={locked} aria-label="Document reference" value={item.invoiceNo} onChange={e => updateReceivable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input readOnly={locked} aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updateReceivable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input readOnly={locked || !!item.importKind} aria-label="Paid (RM)" type="number" value={item.paid} onChange={e => updateReceivable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#fbbf24' : '#34d399' }}>{fmt(balance).replace(/^(?:MYR|RM)\s*/, '')}</span>
-                            <button aria-label="Remove customer entry" onClick={() => removeReceivable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                            <button disabled={locked} aria-label="Remove customer entry" onClick={() => removeReceivable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
 
-                            <details className="ac-detail"><summary>Details · {item.postingAccount ? postingAccounts[item.postingAccount] || 'Account selected' : 'Schedule only'}{item.dueDate ? ' · Due ' + item.dueDate : ''}</summary><div>
-                              <label>Document date <input type="date" aria-label="AR document date" value={item.invoiceDate || ''} onChange={e => updateReceivable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
-                              <label>Due date <input type="date" aria-label="AR due date" value={item.dueDate || ''} onChange={e => updateReceivable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
-                              <label>Posting account<select aria-label="AR posting account" value={item.postingAccount || ''} onChange={e => updateReceivable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
+                            <details className="ac-detail"><summary>Details · {locked ? 'Paid from approved bank allocations · ' : ''}{item.postingAccount ? postingAccounts[item.postingAccount] || 'Account selected' : 'Schedule only'}{item.dueDate ? ' · Due ' + item.dueDate : ''}</summary><div>
+                              <label>Document date <input readOnly={locked} type="date" aria-label="AR document date" value={item.invoiceDate || ''} onChange={e => updateReceivable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
+                              <label>Due date <input readOnly={locked} type="date" aria-label="AR due date" value={item.dueDate || ''} onChange={e => updateReceivable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
+                              <label>Posting account<select disabled={locked || !!item.importKind} aria-label="AR posting account" value={item.postingAccount || ''} onChange={e => updateReceivable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
                                 <option value="">Schedule only (no posting)</option>
                                 {[...invoiceAccounts.AR].map(code => <option key={code} value={code}>{postingAccounts[code]}</option>)}
                               </select></label>
@@ -8433,6 +8491,11 @@ export default function App() {
                   <h3>Trade Payables (Creditors)</h3>
                   <button onClick={addPayable} style={{ padding: '4px 10px', background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 4, color: '#f87171', fontSize: 10, cursor: 'pointer' }}>+ Add Supplier</button>
                 </header>
+                <CustomerCollections key={workspaceId+'|supplier|'+bankReportingPeriod?.start+'|'+bankReportingPeriod?.end} mode="supplier"
+                  context={supplierContext} state={supplierState} effectiveInvoices={tradePayables} revenueAccounts={invoiceAccounts.AP}
+                  classify={tx=>FSEngine.resolveClassification(tx).code} periodKey={workspaceId+'|'+bankReportingPeriod?.start+'|'+bankReportingPeriod?.end}
+                  commitInvoices={rows=>setTradePayables(prev=>[...prev,...rows])} commitLinks={setSupplierPaymentLinks} issues={supplierPaymentIssues} />
+                <RegisterAgeing context={supplierContext} state={supplierState} mode="supplier" />
                 <div className="ac-table-wrap" role="region" aria-label="Suppliers table" tabIndex={0}>
                   {tradePayables.length === 0 ? (
                     <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>No payables. Click "+ Add Supplier" to add.</div>
@@ -8442,20 +8505,21 @@ export default function App() {
                         <span>Supplier</span><span>Reference</span><span>Amount (RM)</span><span>Paid (RM)</span><span>Outstanding (RM)</span><span></span>
                       </div>
                       {tradePayables.map((item, i) => {
+                        const locked=supplierState.linkedIds.has(String(item.id));
                         const balance = (parseFloat(item.amount) || 0) - (parseFloat(item.paid) || 0);
                         return (
                           <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 130px repeat(3,110px) 26px', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
-                            <input aria-label="Supplier" value={item.supplierName} onChange={e => updatePayable(item.id, 'supplierName', e.target.value)} placeholder="Supplier" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input aria-label="Document reference" value={item.invoiceNo} onChange={e => updatePayable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
-                            <input aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updatePayable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
-                            <input aria-label="Paid (RM)" type="number" value={item.paid} onChange={e => updatePayable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input readOnly={locked} aria-label="Supplier" value={item.supplierName} onChange={e => updatePayable(item.id, 'supplierName', e.target.value)} placeholder="Supplier" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input readOnly={locked} aria-label="Document reference" value={item.invoiceNo} onChange={e => updatePayable(item.id, 'invoiceNo', e.target.value)} placeholder="INV#" style={{ ...inputStyle, padding: '3px 6px', fontSize: 9 }} />
+                            <input readOnly={locked} aria-label="Amount (RM)" type="number" value={item.amount} onChange={e => updatePayable(item.id, 'amount', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
+                            <input readOnly={locked || !!item.importKind} aria-label="Paid (RM)" type="number" value={item.paid} onChange={e => updatePayable(item.id, 'paid', e.target.value)} style={{ ...numInputStyle, padding: '3px 4px', fontSize: 9 }} />
                             <span style={{ fontFamily: 'monospace', fontSize: 9, color: balance > 0 ? '#f87171' : '#34d399' }}>{fmt(balance).replace(/^(?:MYR|RM)\s*/, '')}</span>
-                            <button aria-label="Remove supplier entry" onClick={() => removePayable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
+                            <button disabled={locked} aria-label="Remove supplier entry" onClick={() => removePayable(item.id)} style={{ width: 16, height: 16, background: 'rgba(239,68,68,0.2)', border: 'none', borderRadius: 2, color: '#f87171', cursor: 'pointer', fontSize: 9 }}>×</button>
 
                             <details className="ac-detail"><summary>Details · {item.postingAccount ? postingAccounts[item.postingAccount] || 'Account selected' : 'Schedule only'}{item.dueDate ? ' · Due ' + item.dueDate : ''}</summary><div>
-                              <label>Document date <input type="date" aria-label="AP document date" value={item.invoiceDate || ''} onChange={e => updatePayable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
-                              <label>Due date <input type="date" aria-label="AP due date" value={item.dueDate || ''} onChange={e => updatePayable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
-                              <label>Posting account<select aria-label="AP posting account" value={item.postingAccount || ''} onChange={e => updatePayable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
+                              <label>Document date <input readOnly={locked} type="date" aria-label="AP document date" value={item.invoiceDate || ''} onChange={e => updatePayable(item.id, 'invoiceDate', e.target.value)} style={inputStyle} /></label>
+                              <label>Due date <input readOnly={locked} type="date" aria-label="AP due date" value={item.dueDate || ''} onChange={e => updatePayable(item.id, 'dueDate', e.target.value)} style={inputStyle} /></label>
+                              <label>Posting account<select disabled={locked || !!item.importKind} aria-label="AP posting account" value={item.postingAccount || ''} onChange={e => updatePayable(item.id, 'postingAccount', e.target.value)} style={inputStyle}>
                                 <option value="">Schedule only (no posting)</option>
                                 {[...invoiceAccounts.AP].map(code => <option key={code} value={code}>{postingAccounts[code]}</option>)}
                               </select></label>
@@ -8562,111 +8626,29 @@ export default function App() {
               <div className="ac-panel-frame" style={{ background: 'rgba(31,41,55,0.6)', borderRadius: 10, border: '1px solid rgba(75,85,99,0.3)', overflow: 'hidden' }}>
                 <header style={{ padding: '10px 16px', borderBottom: '1px solid rgba(75,85,99,0.2)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <h3>Cash & Bank</h3>
-                  <span style={{ fontSize: 9, color: '#b7c2d2' }}>Calculated from transactions · RM</span>
+                  <span style={{ fontSize: 9, color: '#b7c2d2' }}>Book balances · RM</span>
                 </header>
-                <div className="ac-table-wrap" role="region" aria-label="Cash and bank table" tabIndex={0}>
-                  {banks.length === 0 && cashBankLedger.filter(c => c.accountName?.toLowerCase().includes('cash')).length === 0 ? (
-                    <div style={{ padding: 20, textAlign: 'center', color: '#6b7280', fontSize: 11 }}>
-                      No bank accounts. Add banks in the "Banks" tab to see balances here.
-                    </div>
-                  ) : (
-                    <>
-                      <div className="ac-head" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: 'rgba(59,130,246,0.1)', borderRadius: 4, fontSize: 8, fontWeight: 600, color: '#9ca3af', marginBottom: 4 }}>
-                        <span>Account Name</span>
-                        <span style={{ textAlign: 'right' }}>Opening</span>
-                        <span style={{ textAlign: 'right' }}>Movement</span>
-                        <span style={{ textAlign: 'right' }}>Closing</span>
-                      </div>
-                      
-                      {/* Bank accounts - auto-calculated */}
-                      {subledgerTotals.bankBalances.map((bank, i) => {
-                        const movement = bank.deposits - bank.withdrawals;
-                        // V10: Use ledger closing (bank statement) as the displayed closing
-                        const displayClosing = bank.ledgerClosing !== null ? bank.ledgerClosing : bank.closingBalance;
-                        const hasReconciliationDiff = bank.ledgerClosing !== null && Math.abs(bank.closingBalance - bank.ledgerClosing) > 0.01;
-                        
-                        return (
-                          <React.Fragment key={bank.id}>
-                            <div className="ac-row" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: i % 2 ? 'transparent' : 'rgba(17,24,39,0.3)', borderRadius: 4, alignItems: 'center', fontSize: 9 }}>
-                              <div>
-                                <div style={{ fontWeight: 500 }}>{bank.bankName}</div>
-                                <div style={{ fontSize: 8, color: '#6b7280' }}>{bank.txCount} txns</div>
-                              </div>
-                              <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#9ca3af' }}>
-                                {fmt(bank.openingBalance).replace(/^(?:MYR|RM)\s*/, '')}
-                              </span>
-                              <span style={{ fontFamily: 'monospace', textAlign: 'right', color: movement >= 0 ? '#34d399' : '#f87171' }}>
-                                {movement >= 0 ? '+' : ''}{fmt(movement).replace(/^(?:MYR|RM)\s*/, '')}
-                              </span>
-                              <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#60a5fa', fontWeight: 600 }}>
-                                {fmt(displayClosing).replace(/^(?:MYR|RM)\s*/, '')}
-                              </span>
-                            </div>
-                            {/* V10: Show reconciliation difference if calculated differs from bank statement */}
-                            {hasReconciliationDiff && (
-                              <div className="ac-row ac-adjustment" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '2px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, alignItems: 'center', fontSize: 8, color: '#fbbf24', marginBottom: 4 }}>
-                                <span>↳ Calculated from txns</span>
-                                <span></span>
-                                <span style={{ textAlign: 'right', color: '#f87171' }}>
-                                  Diff: {fmt(bank.ledgerClosing - bank.closingBalance).replace(/^(?:MYR|RM)\s*/, '')}
-                                </span>
-                                <span style={{ fontFamily: 'monospace', textAlign: 'right' }}>
-                                  {fmt(bank.closingBalance).replace(/^(?:MYR|RM)\s*/, '')}
-                                </span>
-                              </div>
-                            )}
-                          </React.Fragment>
-                        );
-                      })}
-                      
-                      {/* Cash account (petty cash) - from cashBankLedger */}
-                      {cashBankLedger.filter(c => c.accountName?.toLowerCase().includes('cash')).map((item, i) => {
-                        const cashOpening = parseFloat(item.openingBalance) || 0;
-                        const movement = subledgerTotals.cashClosing - cashOpening;
-                        return (
-                          <div className="ac-row" key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '4px 6px', background: 'rgba(251,191,36,0.1)', borderRadius: 4, alignItems: 'center', fontSize: 9, marginTop: 4 }}>
-                            <div>
-                              <div style={{ fontWeight: 500 }}>{item.accountName || 'Cash'}</div>
-                              <div style={{ fontSize: 8, color: '#fbbf24' }}>{cashTxs.length} vouchers</div>
-                            </div>
-                            <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#9ca3af' }}>
-                              {fmt(cashOpening).replace(/^(?:MYR|RM)\s*/, '')}
-                            </span>
-                            <span style={{ fontFamily: 'monospace', textAlign: 'right', color: movement >= 0 ? '#34d399' : '#f87171' }}>
-                              {movement >= 0 ? '+' : ''}{fmt(movement).replace(/^(?:MYR|RM)\s*/, '')}
-                            </span>
-                            <span style={{ fontFamily: 'monospace', textAlign: 'right', color: '#fbbf24', fontWeight: 600 }}>
-                              {fmt(subledgerTotals.cashClosing).replace(/^(?:MYR|RM)\s*/, '')}
-                            </span>
-                          </div>
-                        );
-                      })}
-                      
-                      {/* Total row */}
-                      <div className="ac-total" style={{ display: 'grid', gridTemplateColumns: '1fr repeat(3,140px)', gap: 4, padding: '6px', background: 'rgba(59,130,246,0.15)', borderRadius: 4, marginTop: 6, fontSize: 9, fontWeight: 700 }}>
-                        <span>Total</span>
-                        <span style={{ fontFamily: 'monospace', color: '#9ca3af', textAlign: 'right' }}>
-                          {fmt(subledgerTotals.bankBalances.reduce((s, b) => s + b.openingBalance, 0) + (parseFloat(cashBankLedger.find(c => c.accountName?.toLowerCase().includes('cash'))?.openingBalance) || 0)).replace(/^(?:MYR|RM)\s*/, '')}
-                        </span>
-                        <span style={{ fontFamily: 'monospace', textAlign: 'right' }}></span>
-                        <span style={{ fontFamily: 'monospace', color: '#60a5fa', textAlign: 'right' }}>
-                          {fmt(subledgerTotals.cashBank).replace(/^(?:MYR|RM)\s*/, '')}
-                        </span>
-                      </div>
-                      
-                      {/* Add Cash Account button if none exists */}
-                      {cashBankLedger.filter(c => c.accountName?.toLowerCase().includes('cash')).length === 0 && (
-                        <button 
-                          onClick={() => {
-                            const id = `cb_${Date.now()}`;
-                            setCashBankLedger(prev => [...prev, { id, accountName: 'Cash', bankName: '', accountNo: '', openingBalance: 0, closingBalance: 0, reconciled: false }]);
-                          }}
-                          style={{ marginTop: 8, padding: '4px 10px', background: 'rgba(251,191,36,0.2)', border: 'none', borderRadius: 4, color: '#fbbf24', fontSize: 9, cursor: 'pointer', width: '100%' }}
-                        >
-                          + Add Petty Cash Account
-                        </button>
-                      )}
-                    </>
+                <div className="ac-table-wrap" role="region" aria-label="Cash and bank table" tabIndex={0} style={{ overflowX: 'auto' }}>
+                  <p style={{ padding: '4px 12px', fontSize: 11, color: '#fbbf24' }}>
+                    The balance sheet tie-out is an internal check. Review bank statements and physical cash counts separately.
+                  </p>
+                  <table style={{ width: '100%', textAlign: 'left', fontSize: 11 }}>
+                    <thead><tr>{['Account name', 'Opening', 'Movement', 'Closing'].map(header =>
+                      <th key={header} scope="col" style={{ padding: 7 }}>{header}</th>)}</tr></thead>
+                    <tbody>{cashBookRows().slice(1).map((row, i) =>
+                      <tr key={i}>{[row[1], ...row.slice(4, 7)].map((value, j) =>
+                        <td key={j} style={{ padding: 7, whiteSpace: 'nowrap' }}>
+                          {typeof value === 'number' ? fmt(value) : (value ?? '—')}
+                        </td>)}</tr>
+                    )}</tbody>
+                  </table>
+                  <p style={{ padding: '4px 12px', fontSize: 11 }}>
+                    {cashBookRows().at(-1)[8]} · {cashBookRows().at(-1)[10]}
+                  </p>
+                  {cashBankLedger.every(c => !c.accountName?.toLowerCase().includes('cash')) && (
+                    <button onClick={() => {
+                      setCashBankLedger(prev => [...prev, { id: `cb_${Date.now()}`, accountName: 'Cash', bankName: '', accountNo: '', openingBalance: 0, closingBalance: 0, reconciled: false }]);
+                    }} style={{ marginTop: 8 }}>+ Add Petty Cash Account</button>
                   )}
                 </div>
               </div> </div>}

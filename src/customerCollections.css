@@ -1,0 +1,29 @@
+.collections-box { margin:12px 0; padding:14px; border:1px solid #4a596f; border-radius:10px; background:#192332; color:#f2f6fa; }
+.collections-box h4 { margin:0 0 10px; font-size:16px; }
+.collections-box details { border-top:1px solid #374559; padding:10px 0; }
+.collections-box summary { cursor:pointer; font-size:15px; min-height:32px; font-weight:650; }
+.collections-box a {color:#b8d8ff;}
+.collections-box p,.collections-box small {color:#c4d0df;}
+.collections-box .collections-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:10px; margin:10px 0; }
+.collections-box select,.collections-box input:not([type=checkbox]) { color:#f2f6fa; background:#111a28; border:1px solid #6b7d95; border-radius:6px; min-height:40px; width:100%; max-width:100%; }
+.collections-box .collections-line { border-top:1px solid #465367; overflow-wrap:anywhere; padding:9px 0; }
+.collections-box .collections-check { display:flex; align-items:center; margin:12px 0; }
+.collections-box .collections-check input { width:auto; }
+.collections-box button { margin:4px 0; }
+.collections-box [role=alert],.collections-box [aria-label='Customer close issues'] {color:#ffd49e;}
+.collections-heading { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
+.collections-heading h4 { margin:0; }
+.collections-heading label { width:min(220px,100%); }
+.collections-box .collections-primary { background:#e8f2ff;color:#183555;font-weight:700;min-height:40px;border-color:#afc8e8; }
+.collections-box .collections-totals { border-left:3px solid #e5a368;background:#283140;padding:9px 12px; }
+.collections-box .collections-totals.matched {border-color:#65cdb0;}
+.collections-box summary:focus-visible,.collections-box input:focus-visible,.collections-box select:focus-visible,.collections-box button:focus-visible { outline:2px solid #a5c9ff;outline-offset:2px; }
+@media(max-width:600px) {
+  .collections-box :is(button,summary,input:not([type=checkbox]),select) {min-height:44px;}
+  .collections-box :is(input:not([type=checkbox]),select) {font-size:16px!important;}
+  .collections-heading label {width:100%;}
+}
+.collections-box, .collections-box :is(summary, input, select, button) {scroll-margin-top:105px;}
+@media(max-width:600px) {
+  .collections-box, .collections-box :is(summary, input, select, button) {scroll-margin-top:145px;}
+}
